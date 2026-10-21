@@ -658,6 +658,7 @@ static void writeIntraframe(void)
 {
     blackboxMainState_t *blackboxCurrent = blackboxHistory[0];
 
+    blackboxBeginFrame();
     blackboxWrite('I');
 
     blackboxWriteUnsignedVB(blackboxIteration);
@@ -793,6 +794,8 @@ static void writeIntraframe(void)
     }
 #endif
 
+    blackboxEndFrame();
+
     //Rotate our history buffers:
 
     //The current state becomes the new "before" state
@@ -824,6 +827,7 @@ static void writeInterframe(void)
     blackboxMainState_t *blackboxCurrent = blackboxHistory[0];
     blackboxMainState_t *blackboxLast = blackboxHistory[1];
 
+    blackboxBeginFrame();
     blackboxWrite('P');
 
     //No need to store iteration count since its delta is always 1
@@ -972,6 +976,8 @@ static void writeInterframe(void)
     }
 #endif
 
+    blackboxEndFrame();
+
     //Rotate our history buffers
     blackboxHistory[2] = blackboxHistory[1];
     blackboxHistory[1] = blackboxHistory[0];
@@ -986,6 +992,7 @@ static void writeSlowFrame(void)
 {
     int32_t values[3];
 
+    blackboxBeginFrame();
     blackboxWrite('S');
 
     blackboxWriteUnsignedVB(slowHistory.flightModeFlags);
@@ -998,6 +1005,7 @@ static void writeSlowFrame(void)
     values[1] = slowHistory.rxSignalReceived ? 1 : 0;
     values[2] = slowHistory.rxFlightChannelsValid ? 1 : 0;
     blackboxWriteTag2_3S32(values);
+    blackboxEndFrame();
 
     blackboxSlowFrameIterationTimer = 0;
 }
@@ -1196,18 +1204,21 @@ static bool inMotorTestMode(void)
 #ifdef USE_GPS
 static void writeGPSHomeFrame(void)
 {
+    blackboxBeginFrame();
     blackboxWrite('H');
 
     blackboxWriteSignedVB(GPS_home_llh.lat);
     blackboxWriteSignedVB(GPS_home_llh.lon);
     blackboxWriteSignedVB(GPS_home_llh.altCm / 10); //log homes altitude, in increments of 0.1m
     blackboxWriteUnsignedVB(gpsDateTimeToEpoch(&gpsSol.dateTime));
+    blackboxEndFrame();
 
     gpsHistory.GPS_home = GPS_home_llh;
 }
 
 static void writeGPSFrame(timeUs_t currentTimeUs)
 {
+    blackboxBeginFrame();
     blackboxWrite('G');
 
     /*
@@ -1239,6 +1250,7 @@ static void writeGPSFrame(timeUs_t currentTimeUs)
     blackboxWriteSignedVB(gpsSol.velned.velD);
 
     blackboxWriteUnsignedVB(gpsSol.time);
+    blackboxEndFrame();
 
     gpsHistory.GPS_numSat = gpsSol.numSat;
     gpsHistory.GPS_coord = gpsSol.llh;
@@ -1891,6 +1903,7 @@ void blackboxLogEvent(FlightLogEvent event, flightLogEventData_t *data)
     }
 
     //Shared header for event frames
+    blackboxBeginFrame();
     blackboxWrite('E');
     blackboxWrite(event);
 
@@ -1926,6 +1939,7 @@ void blackboxLogEvent(FlightLogEvent event, flightLogEventData_t *data)
     default:
         break;
     }
+    blackboxEndFrame();
 }
 
 /* If an arming beep has played since it was last logged, write the time of the arming beep to the log as a synchronization point */

@@ -14,7 +14,7 @@
 #define TRANS_BYTES     512
 #define FLASH_SECTOR    4096
 #define MSP_MAX_PAYLOAD 1024
-#define DATA_MAX        256
+#define DATA_MAX        480
 #define HEADER_SIZE     FLASH_SECTOR
 #define HDR_MAGIC       0x42435341u
 

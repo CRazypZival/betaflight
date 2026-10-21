@@ -9,6 +9,7 @@ static unsigned frames;
 static uint8_t stream[16384];
 static uint32_t writePtr;
 static uint8_t lastSeq;
+static uint16_t packetEnds[512];
 static busSegment_t *pendingSegments;
 static bool dmaEnabled = true;
 static uint32_t sharedBusyUntil;
@@ -44,6 +45,8 @@ static void completeDMA(void)
     assert(cmd == ASCENT_MSP_DATA);
     memcpy(stream + writePtr, tx + 8, len);
     writePtr += len;
+    assert(frames < sizeof(packetEnds) / sizeof(packetEnds[0]));
+    packetEnds[frames] = writePtr;
     frames++;
 }
 
@@ -68,6 +71,11 @@ static void reset(void)
     frames = 0; writePtr = 0; lastSeq = 0;
     memset(stream, 0, sizeof(stream));
     ringHead = ringTail = 0;
+    committedHead = frameStart = 0;
+    writingFrame = droppingFrame = false;
+    memset(frameEnds, 0, sizeof(frameEnds));
+    memset(debug, 0, sizeof(debug));
+    transaction.sequence = 0;
     ascentAvailable = false;
     transaction.state = ASCENT_IDLE;
     transaction.nextFrameUs = 0;
@@ -86,7 +94,7 @@ int main(void)
     ascentWrite(data, sizeof(data));
     assert(!ascentFlushed());
     drain(2000);
-    assert(ascentFlushed() && frames == 3 && writePtr == sizeof(data));
+    assert(ascentFlushed() && frames == 2 && writePtr == sizeof(data));
     assert(memcmp(stream, data, sizeof(data)) == 0);
     puts("PASS streamed bytes arrive in order across chunked DATA frames");
 
@@ -154,5 +162,74 @@ int main(void)
         assert((int)ascentWriteFree() == ASCENT_RING_SIZE - 1 - 100 * (i + 1));
     }
     puts("PASS write free space accounting");
+
+    reset();
+    ascentBeginFrame();
+    ascentWrite(data, 200);
+    drain(10);
+    assert(frames == 0 && !ascentFlushed());
+    ascentWrite(data + 200, 100);
+    ascentEndFrame();
+    drain(100);
+    assert(frames == 1 && writePtr == 300 && memcmp(stream, data, 300) == 0);
+    puts("PASS incomplete frame cannot be transmitted");
+
+    reset();
+    const uint16_t sizes[] = { 50, 200, 230, 1, 479, 300, 300, 100 };
+    uint8_t expected[2048];
+    uint16_t ends[sizeof(sizes) / sizeof(sizes[0])];
+    unsigned total = 0;
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        ascentBeginFrame();
+        ascentWrite(data, sizes[i]);
+        ascentEndFrame();
+        memcpy(expected + total, data, sizes[i]);
+        total += sizes[i];
+        ends[i] = total;
+    }
+    drain(200);
+    assert(writePtr == total && memcmp(stream, expected, total) == 0);
+    assert(frames == 4 && packetEnds[0] == 480 && packetEnds[1] == 960);
+    for (unsigned i = 0; i < frames; i++) {
+        bool found = false;
+        for (unsigned j = 0; j < sizeof(ends) / sizeof(ends[0]); j++) {
+            found |= packetEnds[i] == ends[j];
+        }
+        assert(found);
+    }
+    puts("PASS packets contain only complete frames and coalesce multiple frames");
+
+    reset();
+    ascentBeginFrame(); ascentWrite(data, ASCENT_CHUNK); ascentEndFrame();
+    ascentBeginFrame(); ascentWrite(data, ASCENT_CHUNK + 1); ascentEndFrame();
+    ascentBeginFrame(); ascentWrite(data, 10); ascentEndFrame();
+    drain(100);
+    assert(debug[6] == 1 && debug[3] == 0 && frames == 2);
+    assert(writePtr == ASCENT_CHUNK + 10 && packetEnds[0] == ASCENT_CHUNK);
+    assert(memcmp(stream, data, ASCENT_CHUNK) == 0);
+    assert(memcmp(stream + ASCENT_CHUNK, data, 10) == 0);
+    puts("PASS exact maximum frame accepted, oversized frame dropped whole, next frame intact");
+
+    reset();
+    for (unsigned i = 0; i < 8; i++) {
+        ascentBeginFrame(); ascentWrite(data, 480); ascentEndFrame();
+    }
+    ascentBeginFrame(); ascentWrite(data, 400); ascentEndFrame();
+    assert(debug[3] == 1 && ringHead == 3840 && committedHead == 3840);
+    drain(200);
+    assert(writePtr == 3840 && frames == 8);
+    ascentBeginFrame(); ascentWrite(data, 400); ascentEndFrame();
+    drain(100);
+    assert(frames == 9 && writePtr == 4240 && packetEnds[8] == 4240);
+    assert(memcmp(stream + 3840, data, 400) == 0);
+    puts("PASS ring full rolls back whole frame; frame across ring wrap remains one packet");
+
+    reset();
+    for (unsigned i = 0; i < 260; i++) {
+        ascentBeginFrame(); ascentWrite(data, 2); ascentEndFrame();
+        drain(10);
+    }
+    assert(frames == 260 && lastSeq == 4 && writePtr == 520);
+    puts("PASS sequence wrap preserves frame delivery");
     return 0;
 }

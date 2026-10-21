@@ -42,6 +42,8 @@ extern int32_t blackboxHeaderBudget;
 
 void blackboxOpen(void);
 void blackboxWrite(uint8_t value);
+void blackboxBeginFrame(void);
+void blackboxEndFrame(void);
 int blackboxWriteString(const char *s);
 
 void blackboxDeviceFlush(void);

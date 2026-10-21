@@ -69,6 +69,16 @@ static uint8_t chunkBuf[ASCENT_CHUNK];
 static uint8_t ringBuf[ASCENT_RING_SIZE];
 static volatile uint16_t ringHead;
 static volatile uint16_t ringTail;
+static uint16_t committedHead;
+static uint8_t frameEnds[ASCENT_RING_SIZE / 8];
+static uint16_t frameStart;
+static bool writingFrame;
+static bool droppingFrame;
+
+static bool isFrameEnd(uint16_t pos)
+{
+    return frameEnds[pos / 8] & (1U << (pos % 8));
+}
 
 static uint8_t crc8_dvb_s2(uint8_t crc, const uint8_t *data, int len)
 {
@@ -118,7 +128,7 @@ void ascentUpdate(void)
         return;
     }
 
-    if (cmp32(now, transaction.nextFrameUs) < 0 || ringHead == ringTail || spiIsBusy(ascentDev)) {
+    if (cmp32(now, transaction.nextFrameUs) < 0 || committedHead == ringTail || spiIsBusy(ascentDev)) {
         return;
     }
 
@@ -130,16 +140,23 @@ void ascentUpdate(void)
 
     debug[2]++;
 
-    uint16_t used = (ringHead - ringTail) & ASCENT_RING_MASK;
+    uint16_t used = (committedHead - ringTail) & ASCENT_RING_MASK;
     uint16_t take = MIN(used, (uint16_t)ASCENT_CHUNK);
+    while (take && !isFrameEnd((ringTail + take - 1) & ASCENT_RING_MASK)) {
+        take--;
+    }
+    if (!take) {
+        return;
+    }
     uint16_t contiguous = MIN(take, (uint16_t)(ASCENT_RING_SIZE - ringTail));
     memcpy(chunkBuf, &ringBuf[ringTail], contiguous);
+    memcpy(chunkBuf + contiguous, ringBuf, take - contiguous);
 
-    int length = buildFrame(frameBuf, ++transaction.sequence, ASCENT_MSP_DATA, chunkBuf, contiguous);
+    int length = buildFrame(frameBuf, ++transaction.sequence, ASCENT_MSP_DATA, chunkBuf, take);
     transaction.frameLength = (length + 3) & ~3;
     memset(frameBuf + length, 0xFF, transaction.frameLength - length);
 
-    ringTail = (ringTail + contiguous) & ASCENT_RING_MASK;
+    ringTail = (ringTail + take) & ASCENT_RING_MASK;
 
     segments[0] = (busSegment_t) {
         .u.buffers = { frameBuf, NULL }, .len = transaction.frameLength, .negateCS = true,
@@ -150,18 +167,50 @@ void ascentUpdate(void)
     spiSequence(ascentDev, segments);
 }
 
+void ascentBeginFrame(void)
+{
+    frameStart = ringHead;
+    writingFrame = true;
+    droppingFrame = false;
+}
+
+void ascentEndFrame(void)
+{
+    if (droppingFrame) {
+        ringHead = frameStart;
+    } else if (ringHead != frameStart) {
+        const uint16_t end = (ringHead - 1) & ASCENT_RING_MASK;
+        frameEnds[end / 8] |= 1U << (end % 8);
+        committedHead = ringHead;
+    }
+    writingFrame = false;
+    droppingFrame = false;
+}
+
 void ascentWrite(const uint8_t *data, int len)
 {
-    if (!ascentAvailable) {
+    if (!ascentAvailable || droppingFrame) {
         return;
     }
     for (int i = 0; i < len; i++) {
+        if (writingFrame && ((ringHead - frameStart) & ASCENT_RING_MASK) >= ASCENT_CHUNK) {
+            droppingFrame = true;
+            debug[6]++;
+            return;
+        }
         uint16_t next = (ringHead + 1) & ASCENT_RING_MASK;
         if (next == ringTail) {
+            droppingFrame = writingFrame;
             debug[3]++;
             return;
         }
+        const uint8_t bit = 1U << (ringHead % 8);
+        frameEnds[ringHead / 8] &= ~bit;
         ringBuf[ringHead] = data[i];
+        if (!writingFrame) {
+            frameEnds[ringHead / 8] |= bit;
+            committedHead = next;
+        }
         ringHead = next;
         debug[1] = ringHead;
     }
@@ -174,7 +223,7 @@ int ascentWriteFree(void)
 
 bool ascentFlushed(void)
 {
-    return !ascentAvailable || (transaction.state == ASCENT_IDLE && ringHead == ringTail);
+    return !ascentAvailable || (!writingFrame && transaction.state == ASCENT_IDLE && ringHead == ringTail);
 }
 
 bool ascentIsAvailable(void)

@@ -20,8 +20,7 @@
 #define PREINIT_PIN_STATE_HIGH 1
 #define FLASHIO_SPI 0
 #define FLASH_TYPE_NOR 0
-#define ASCENT_CHUNK 256
-#define ASCENT_RING_SIZE 4096
+#include "../../main/drivers/ascent.h"
 #define ASCENT_MAGIC "ASCENT01"
 
 void ascentInit(void);

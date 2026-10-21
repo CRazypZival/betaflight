@@ -60,6 +60,16 @@ int main(void)
     assert(writes == baseline + 2 && written == 2 * sizeof(payload));
     puts("PASS DATA appends once per sequence, replay-safe");
 
+    uint8_t maximum[DATA_MAX + 1];
+    memset(maximum, 0x57, sizeof(maximum));
+    uint32_t offset = written;
+    request(7, ASCENT_DATA, maximum, DATA_MAX);
+    assert(resp_len == 9 && written == offset + DATA_MAX);
+    assert(memcmp(media + HEADER_SIZE + offset, maximum, DATA_MAX) == 0);
+    request(8, ASCENT_DATA, maximum, DATA_MAX + 1);
+    assert(!resp_len && written == offset + DATA_MAX);
+    puts("PASS maximum DATA payload accepted, oversized payload rejected");
+
     request(3, ASCENT_PING, NULL, 0);
     assert(resp_len == 17 && memcmp(respbuf + 8, "ASCENT01", 8) == 0);
     request(4, ASCENT_STATUS, NULL, 0);

@@ -26,12 +26,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ASCENT_CHUNK 256
+#define ASCENT_CHUNK 480
 #define ASCENT_RING_SIZE 4096
 
 void ascentInit(void);
 void ascentUpdate(void);
-// Drops new bytes when the ring is full.
+void ascentBeginFrame(void);
+void ascentEndFrame(void);
+// Framed writes are committed or dropped as a whole.
 void ascentWrite(const uint8_t *data, int len);
 int ascentWriteFree(void);
 bool ascentFlushed(void);

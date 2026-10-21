@@ -113,6 +113,24 @@ static uint16_t bbRateMax;
 static uint32_t bbDrops;
 #endif
 
+void blackboxBeginFrame(void)
+{
+#ifdef USE_ASCENT
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
+        ascentBeginFrame();
+    }
+#endif
+}
+
+void blackboxEndFrame(void)
+{
+#ifdef USE_ASCENT
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
+        ascentEndFrame();
+    }
+#endif
+}
+
 void blackboxWrite(uint8_t value)
 {
 #ifdef DEBUG_BB_OUTPUT
