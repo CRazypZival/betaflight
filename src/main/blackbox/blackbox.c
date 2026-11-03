@@ -50,6 +50,9 @@
 #include "drivers/compass/compass.h"
 #include "drivers/sensor.h"
 #include "drivers/time.h"
+#ifdef USE_ASCENT
+#include "drivers/ascent.h"
+#endif
 #ifdef USE_DSHOT_TELEMETRY
 #include "drivers/dshot.h"
 #endif
@@ -352,7 +355,11 @@ typedef enum {
     BLACKBOX_STATE_SHUTTING_DOWN,
     BLACKBOX_STATE_START_ERASE,
     BLACKBOX_STATE_ERASING,
-    BLACKBOX_STATE_ERASED
+    BLACKBOX_STATE_ERASED,
+#ifdef USE_ASCENT
+    BLACKBOX_STATE_WAIT_HEADER,
+    BLACKBOX_STATE_HEADER_PREPARED,
+#endif
 } blackboxState_e;
 
 typedef struct blackboxMainState_s {
@@ -465,12 +472,21 @@ static blackboxMainState_t blackboxHistoryRing[3];
 static blackboxMainState_t* blackboxHistory[3];
 
 static bool blackboxModeActivationConditionPresent = false;
+#ifdef USE_ASCENT
+static bool ascentLogStarted;
+#endif
 
 /**
  * Return true if it is safe to edit the Blackbox configuration.
  */
 bool blackboxMayEditConfig(void)
 {
+#ifdef USE_ASCENT
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && !ARMING_FLAG(ARMED) && !ascentLogStarted
+        && (blackboxState == BLACKBOX_STATE_WAIT_HEADER || blackboxState == BLACKBOX_STATE_HEADER_PREPARED)) {
+        return true;
+    }
+#endif
     return blackboxState <= BLACKBOX_STATE_STOPPED;
 }
 
@@ -1088,6 +1104,33 @@ static void blackboxResetIterationTimers(void)
     blackboxSlowFrameIterationTimer = 0;
 }
 
+#ifdef USE_ASCENT
+static bool inMotorTestMode(void);
+static uint32_t ascentConfigHash;
+static uint32_t ascentConfigCheckUs;
+static bool ascentInitialGpsHome;
+
+static uint32_t blackboxAscentConfigHash(void)
+{
+    uint32_t hash = 2166136261U;
+    PG_FOREACH(reg) {
+        for (unsigned i = 0; i < pgSize(reg); i++) {
+            hash = (hash ^ reg->address[i]) * 16777619U;
+        }
+    }
+    for (flightLogFieldCondition_e cond = FLIGHT_LOG_FIELD_CONDITION_FIRST; cond <= FLIGHT_LOG_FIELD_CONDITION_LAST; cond++) {
+        hash = (hash ^ testBlackboxConditionUncached(cond)) * 16777619U;
+    }
+    return hash ^ targetPidLooptime;
+}
+
+static bool blackboxAscentWantsRecording(void)
+{
+    return ARMING_FLAG(ARMED) || blackboxConfig()->mode == BLACKBOX_MODE_ALWAYS_ON
+        || (blackboxConfig()->mode == BLACKBOX_MODE_MOTOR_TEST && inMotorTestMode());
+}
+#endif
+
 /**
  * Start Blackbox logging if it is not already running. Intended to be called upon arming.
  */
@@ -1099,6 +1142,21 @@ static void blackboxStart(void)
         blackboxSetState(BLACKBOX_STATE_DISABLED);
         return;
     }
+
+#ifdef USE_ASCENT
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
+        ascentBeginHeader();
+        ascentLogStarted = false;
+        ascentInitialGpsHome = true;
+        blackboxIInterval = (uint16_t)(32000 / targetPidLooptime);
+        blackboxPInterval = 1 << blackboxConfig()->sample_rate;
+        if (blackboxPInterval > blackboxIInterval) blackboxPInterval = 0;
+        blackboxSInterval = blackboxIInterval * 256;
+        blackboxHighResolutionScale = blackboxConfig()->high_resolution ? 10.0f : 1.0f;
+        ascentConfigHash = blackboxAscentConfigHash();
+        ascentConfigCheckUs = micros();
+    }
+#endif
 
     memset(&gpsHistory, 0, sizeof(gpsHistory));
 
@@ -1136,6 +1194,11 @@ static void blackboxStart(void)
  */
 void blackboxFinish(void)
 {
+#ifdef USE_ASCENT
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && !ascentLogStarted) {
+        ascentCancelLog();
+    }
+#endif
     switch (blackboxState) {
     case BLACKBOX_STATE_DISABLED:
     case BLACKBOX_STATE_STOPPED:
@@ -1987,7 +2050,11 @@ STATIC_UNIT_TESTED bool blackboxShouldLogIFrame(void)
 #ifdef USE_GPS
 STATIC_UNIT_TESTED bool blackboxShouldLogGpsHomeFrame(void)
 {
-    if ((GPS_home_llh.lat != gpsHistory.GPS_home.lat
+    if ((
+#ifdef USE_ASCENT
+         (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && ascentInitialGpsHome) ||
+#endif
+         GPS_home_llh.lat != gpsHistory.GPS_home.lat
          || GPS_home_llh.lon != gpsHistory.GPS_home.lon
          || (blackboxPFrameIndex == blackboxIInterval / 2 && blackboxIFrameIndex % 128 == 0))
         && isFieldEnabled(FIELD_SELECT(GPS))) {
@@ -2021,12 +2088,19 @@ STATIC_UNIT_TESTED void blackboxLogIteration(timeUs_t currentTimeUs)
          * Don't log a slow frame if the slow data didn't change ("I" frames are already large enough without adding
          * an additional item to write at the same time). Unless we're *only* logging "I" frames, then we have no choice.
          */
-        if (blackboxIsOnlyLoggingIntraframes()) {
+        bool slowFrameAfterI = false;
+#ifdef USE_ASCENT
+        slowFrameAfterI = blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && blackboxIteration == 0;
+#endif
+        if (blackboxIsOnlyLoggingIntraframes() && !slowFrameAfterI) {
             writeSlowFrameIfNeeded();
         }
 
         loadMainState(currentTimeUs);
         writeIntraframe();
+        if (blackboxIsOnlyLoggingIntraframes() && slowFrameAfterI) {
+            writeSlowFrameIfNeeded();
+        }
     } else {
         blackboxCheckAndLogArmingBeep();
         blackboxCheckAndLogFlightMode(); // Check for FlightMode status change event
@@ -2045,6 +2119,9 @@ STATIC_UNIT_TESTED void blackboxLogIteration(timeUs_t currentTimeUs)
         if (featureIsEnabled(FEATURE_GPS) && isFieldEnabled(FIELD_SELECT(GPS))) {
             if (blackboxShouldLogGpsHomeFrame()) {
                 writeGPSHomeFrame();
+#ifdef USE_ASCENT
+                ascentInitialGpsHome = false;
+#endif
                 writeGPSFrame(currentTimeUs);
             } else if (gpsSol.numSat != gpsHistory.GPS_numSat
                        || gpsSol.llh.lat != gpsHistory.GPS_coord.lat
@@ -2070,6 +2147,32 @@ void blackboxUpdate(timeUs_t currentTimeUs)
     extern int16_t debug[];
     debug[4] = blackboxState;
     debug[5] = blackboxConfig()->mode;
+
+#ifdef USE_ASCENT
+    if (blackboxConfig()->device != BLACKBOX_DEVICE_ASCENT
+        && (blackboxState == BLACKBOX_STATE_WAIT_HEADER || blackboxState == BLACKBOX_STATE_HEADER_PREPARED)) {
+        ascentCancelLog();
+        blackboxSetState(BLACKBOX_STATE_STOPPED);
+    }
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
+        const bool requested = ascentTakeHeaderRequest();
+        if (requested && blackboxState == BLACKBOX_STATE_STOPPED) {
+            blackboxStart();
+        }
+        if (!ascentLogStarted && blackboxState != BLACKBOX_STATE_STOPPED
+            && blackboxState != BLACKBOX_STATE_DISABLED && blackboxState != BLACKBOX_STATE_SHUTTING_DOWN) {
+            if (!ascentIsAvailable()) {
+                blackboxFinish();
+            } else if (cmp32(currentTimeUs, ascentConfigCheckUs) >= 100000
+                || ((blackboxState == BLACKBOX_STATE_WAIT_HEADER || blackboxState == BLACKBOX_STATE_HEADER_PREPARED)
+                    && ascentHeaderReady() && blackboxAscentWantsRecording())) {
+                // Check again before releasing the first frame, including an arming transition.
+                ascentConfigCheckUs = currentTimeUs;
+                if (ascentConfigHash != blackboxAscentConfigHash()) blackboxStart();
+            }
+        }
+    }
+#endif
 
     switch (blackboxState) {
     case BLACKBOX_STATE_STOPPED:
@@ -2166,9 +2269,34 @@ void blackboxUpdate(timeUs_t currentTimeUs)
     case BLACKBOX_STATE_CACHE_FLUSH:
         // Flush the cache and wait until all possible entries have been written to the media
         if (blackboxDeviceFlushForceComplete()) {
+#ifdef USE_ASCENT
+            if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && cacheFlushNextState == BLACKBOX_STATE_RUNNING) {
+                ascentEndHeader();
+                blackboxSetState(BLACKBOX_STATE_WAIT_HEADER);
+                break;
+            }
+#endif
             blackboxSetState(cacheFlushNextState);
         }
         break;
+#ifdef USE_ASCENT
+    case BLACKBOX_STATE_WAIT_HEADER:
+    case BLACKBOX_STATE_HEADER_PREPARED:
+        if (ascentHeaderReady()) {
+            if (blackboxAscentWantsRecording()) {
+                blackboxResetIterationTimers();
+                blackboxLastArmingBeep = getArmingBeepTimeMicros();
+                memcpy(&blackboxLastFlightModeFlags, &rcModeActivationMask, sizeof(blackboxLastFlightModeFlags));
+                ascentLogStarted = true;
+                ascentSetRecording(true);
+                if (!ARMING_FLAG(ARMED)) startedLoggingInTestMode = true;
+                blackboxSetState(BLACKBOX_STATE_RUNNING);
+            } else {
+                blackboxSetState(BLACKBOX_STATE_HEADER_PREPARED);
+            }
+        }
+        break;
+#endif
     case BLACKBOX_STATE_PAUSED:
         // Only allow resume to occur during an I-frame iteration, so that we have an "I" base to work from
         if (IS_RC_MODE_ACTIVE(BOXBLACKBOX) && blackboxShouldLogIFrame()) {

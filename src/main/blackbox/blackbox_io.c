@@ -485,6 +485,11 @@ bool isBlackboxErased(void)
 void blackboxDeviceClose(void)
 {
     switch (blackboxConfig()->device) {
+#ifdef USE_ASCENT
+    case BLACKBOX_DEVICE_ASCENT:
+        ascentCancelLog();
+        break;
+#endif
     case BLACKBOX_DEVICE_SERIAL:
         // Can immediately close without attempting to flush any remaining data.
         // Since the serial port could be shared with other processes, we have to give it back here

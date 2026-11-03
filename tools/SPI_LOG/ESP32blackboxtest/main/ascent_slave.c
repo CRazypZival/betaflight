@@ -11,16 +11,21 @@
 #define PIN_SCK  12
 #define PIN_CS   13
 
-#define TRANS_BYTES     512
+#define TRANS_BYTES     256
 #define FLASH_SECTOR    4096
-#define MSP_MAX_PAYLOAD 1024
-#define DATA_MAX        480
+#define MSP_MAX_PAYLOAD 247
+#define DATA_MAX        (TRANS_BYTES - 9)
 #define HEADER_SIZE     FLASH_SECTOR
 #define HDR_MAGIC       0x42435341u
 
 #define ASCENT_PING   0x5A01
 #define ASCENT_DATA   0x5A10
 #define ASCENT_STATUS 0x5A07
+#define ASCENT_HEADER 0x5A11
+#define ASCENT_HEADER_REQ 0x5A12
+#define ASCENT_HEADER_ACK 0x5A13
+#define HEADER_CAPACITY 16384
+#define HEADER_META 12
 
 static const char *TAG = "ascent";
 
@@ -92,7 +97,7 @@ static int resp_len;
 
 static int msp_build(uint8_t *out, uint8_t flag, uint16_t cmd, const uint8_t *payload, uint16_t len)
 {
-    out[0] = '$'; out[1] = 'X'; out[2] = '>'; out[3] = flag;
+    out[0] = '$'; out[1] = 'X'; out[2] = '<'; out[3] = flag;
     out[4] = cmd & 0xFF; out[5] = cmd >> 8;
     out[6] = len & 0xFF; out[7] = len >> 8;
     if (len)
@@ -109,17 +114,74 @@ static struct {
 } msp;
 
 static struct {
+    uint32_t session, crc;
+    uint16_t length;
     bool valid;
-    uint8_t flag;
-    uint16_t cmd, len;
-    uint8_t payload[MSP_MAX_PAYLOAD];
-    uint8_t response[TRANS_BYTES];
-    int responseLength;
-} lastRequest;
+    uint8_t data[HEADER_CAPACITY];
+    uint8_t received[HEADER_CAPACITY / 8];
+} header;
+static uint8_t outboundSequence;
+
+static uint32_t read_le(const uint8_t *p, unsigned size)
+{
+    uint32_t value = 0;
+    for (unsigned i = 0; i < size; i++) value |= (uint32_t)p[i] << (i * 8);
+    return value;
+}
+
+static uint32_t header_crc32(const uint8_t *p, unsigned size)
+{
+    uint32_t crc = 0xFFFFFFFFU;
+    for (unsigned i = 0; i < size; i++) {
+        crc ^= p[i];
+        for (unsigned bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320U : 0);
+    }
+    return crc ^ 0xFFFFFFFFU;
+}
+
+static int receive_header(const uint8_t *p, uint16_t len, uint8_t *resp)
+{
+    if (len < HEADER_META || len > DATA_MAX) return 0;
+    const uint32_t session = read_le(p, 4), crc = read_le(p + 8, 4);
+    const unsigned total = read_le(p + 4, 2), offset = read_le(p + 6, 2), count = len - HEADER_META;
+    if (!session || !total || total > HEADER_CAPACITY || offset > total || count > total - offset) return 0;
+    if (session != header.session) {
+        memset(&header, 0, sizeof(header));
+        header.session = session;
+        header.length = total;
+        header.crc = crc;
+        ESP_LOGI(TAG, "HEADER session=%lu length=%u crc=%08lx", (unsigned long)session, total, (unsigned long)crc);
+    }
+    if (total != header.length || crc != header.crc) return 0;
+    if (count) {
+        if (!header.valid) {
+            memcpy(header.data + offset, p + HEADER_META, count);
+            for (unsigned i = offset; i < offset + count; i++) header.received[i / 8] |= 1U << (i % 8);
+        }
+        return 0;
+    }
+    if (offset != total) return 0;
+    bool complete = true;
+    for (unsigned i = 0; i < total; i++) complete &= !!(header.received[i / 8] & (1U << (i % 8)));
+    const bool valid = header.valid || (complete && header_crc32(header.data, total) == crc);
+    if (valid && !header.valid) {
+        storage_append(header.data, total);
+        storage_persist_length();
+        header.valid = true;
+    }
+    uint8_t ack[9];
+    memcpy(ack, p, 4);
+    memcpy(ack + 4, p + 8, 4);
+    ack[8] = valid ? 0 : 1;
+    ESP_LOGI(TAG, "HEADER_ACK session=%lu status=%u stored=%lu", (unsigned long)session, ack[8], (unsigned long)written);
+    return msp_build(resp, ++outboundSequence, ASCENT_HEADER_ACK, ack, sizeof(ack));
+}
 
 static int handle_cmd(uint16_t cmd, const uint8_t *p, uint16_t len, uint8_t *resp)
 {
     switch (cmd) {
+    case ASCENT_HEADER:
+        return receive_header(p, len, resp);
     case ASCENT_PING:
         if (len)
             return 0;
@@ -127,10 +189,10 @@ static int handle_cmd(uint16_t cmd, const uint8_t *p, uint16_t len, uint8_t *res
         return msp_build(resp, msp.flag, cmd, (const uint8_t *)"ASCENT01", 8);
 
     case ASCENT_DATA:
-        if (len < 1 || len > DATA_MAX)
+        if (!header.valid || len < 1 || len > DATA_MAX)
             return 0;
         storage_append(p, len);
-        return msp_build(resp, msp.flag, cmd, NULL, 0);
+        return 0;
 
     case ASCENT_STATUS:
         if (len)
@@ -197,22 +259,7 @@ static void msp_feed(uint8_t b)
         break;
     case P_CRC:
         if (b == msp.crc) {
-            if (lastRequest.valid && lastRequest.flag == msp.flag && lastRequest.cmd == msp.cmd
-                && lastRequest.len == msp.len && memcmp(lastRequest.payload, msp.payload, msp.len) == 0) {
-                resp_len = lastRequest.responseLength;
-                memcpy(respbuf, lastRequest.response, resp_len);
-            } else {
-                resp_len = handle_cmd(msp.cmd, msp.payload, msp.len, respbuf);
-                if (resp_len > 0) {
-                    lastRequest.valid = true;
-                    lastRequest.flag = msp.flag;
-                    lastRequest.cmd = msp.cmd;
-                    lastRequest.len = msp.len;
-                    memcpy(lastRequest.payload, msp.payload, msp.len);
-                    lastRequest.responseLength = resp_len;
-                    memcpy(lastRequest.response, respbuf, resp_len);
-                }
-            }
+            resp_len = handle_cmd(msp.cmd, msp.payload, msp.len, respbuf);
         } else {
             ESP_LOGW(TAG, "crc err cmd=0x%04x", msp.cmd);
         }
@@ -286,7 +333,8 @@ void app_main(void)
              PIN_MOSI, PIN_MISO, PIN_SCK, PIN_CS);
 
     spi_slave_transaction_t t = {0}, *ret;
-    resp_len = 0;
+    resp_len = msp_build(respbuf, ++outboundSequence, ASCENT_HEADER_REQ, (const uint8_t[4]){0}, 4);
+    unsigned requestTicks = 0;
 
     for (;;) {
         memset(txbuf, 0xFF, TRANS_BYTES);
@@ -309,5 +357,9 @@ void app_main(void)
         msp.state = P_IDLE;
         for (int i = 0; i < n; i++)
             msp_feed(rxbuf[i]);
+        if (!header.session && ++requestTicks >= 250 && !resp_len) {
+            requestTicks = 0;
+            resp_len = msp_build(respbuf, ++outboundSequence, ASCENT_HEADER_REQ, (const uint8_t[4]){0}, 4);
+        }
     }
 }

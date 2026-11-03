@@ -31,11 +31,10 @@
 #include "drivers/bus_spi.h"
 #include "drivers/io.h"
 #include "drivers/time.h"
+#include "fc/runtime_config.h"
 #include "pg/bus_spi.h"
 
 extern int16_t debug[];
-
-#define ASCENT_MSP_DATA          0x5A10
 
 #define ASCENT_SPI_SPEED_HZ      8000000
 #define ASCENT_FRAME_GAP_US      3000
@@ -43,6 +42,9 @@ extern int16_t debug[];
 #define ASCENT_RING_MASK         (ASCENT_RING_SIZE - 1)
 
 #define MSP_V2_HDR               9
+#define ASCENT_ACK_TIMEOUT_US    200000
+#define ASCENT_POLL_BYTES        20
+#define ASCENT_HEADER_META       12
 
 static extDevice_t ascentDevInstance;
 static extDevice_t *ascentDev;
@@ -59,9 +61,12 @@ static struct {
     uint8_t sequence;
     uint32_t nextFrameUs;
     uint32_t deadlineUs;
+    bool headerEnd;
+    uint32_t session;
 } transaction;
 
-STATIC_DMA_DATA_AUTO uint8_t frameBuf[MSP_V2_HDR + ASCENT_CHUNK + 3];
+STATIC_DMA_DATA_AUTO uint8_t frameBuf[ASCENT_TRANSACTION_MAX];
+STATIC_DMA_DATA_AUTO uint8_t receiveBuf[ASCENT_TRANSACTION_MAX];
 // The DMA ISR retains this list after ascentUpdate returns.
 static busSegment_t segments[2];
 static uint8_t chunkBuf[ASCENT_CHUNK];
@@ -74,6 +79,87 @@ static uint8_t frameEnds[ASCENT_RING_SIZE / 8];
 static uint16_t frameStart;
 static bool writingFrame;
 static bool droppingFrame;
+
+typedef enum {
+    HEADER_NONE,
+    HEADER_BUILDING,
+    HEADER_SENDING,
+    HEADER_WAIT_ACK,
+    HEADER_READY,
+} ascentHeaderState_e;
+
+static struct {
+    ascentHeaderState_e state;
+    uint32_t session, crc, ackDeadline;
+    uint16_t length, offset;
+    bool requested, recording, sent;
+    uint8_t data[ASCENT_HEADER_CAPACITY];
+} header;
+static uint32_t nextSession;
+
+static uint32_t readLE(const uint8_t *p, unsigned size)
+{
+    uint32_t value = 0;
+    for (unsigned i = 0; i < size; i++) value |= (uint32_t)p[i] << (8 * i);
+    return value;
+}
+
+static void writeLE(uint8_t *p, uint32_t value, unsigned size)
+{
+    for (unsigned i = 0; i < size; i++) p[i] = value >> (8 * i);
+}
+
+static uint32_t headerCRC(uint32_t crc, uint8_t value)
+{
+    crc ^= value;
+    for (unsigned i = 0; i < 8; i++) crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320U : 0);
+    return crc;
+}
+
+void ascentCancelLog(void)
+{
+    header.state = HEADER_NONE;
+    header.recording = header.requested = false;
+    ringHead = ringTail = committedHead = frameStart = 0;
+    writingFrame = droppingFrame = false;
+    memset(frameEnds, 0, sizeof(frameEnds));
+}
+
+void ascentBeginHeader(void)
+{
+    ascentCancelLog();
+    if (!nextSession) nextSession = micros();
+    if (!++nextSession) ++nextSession;
+    header.session = nextSession;
+    header.sent = false;
+    header.length = header.offset = 0;
+    header.crc = 0xFFFFFFFFU;
+    header.state = HEADER_BUILDING;
+}
+
+void ascentEndHeader(void)
+{
+    if (header.state != HEADER_BUILDING) return;
+    header.crc ^= 0xFFFFFFFFU;
+    header.state = header.length ? HEADER_SENDING : HEADER_NONE;
+}
+
+bool ascentTakeHeaderRequest(void)
+{
+    const bool requested = header.requested && !ARMING_FLAG(ARMED);
+    header.requested = false;
+    return requested;
+}
+
+bool ascentHeaderReady(void)
+{
+    return ascentAvailable && header.state == HEADER_READY;
+}
+
+void ascentSetRecording(bool recording)
+{
+    header.recording = recording;
+}
 
 static bool isFrameEnd(uint16_t pos)
 {
@@ -108,6 +194,33 @@ static int buildFrame(uint8_t *out, uint8_t sequence, uint16_t cmd, const uint8_
     return MSP_V2_HDR + len;
 }
 
+static void receiveMessage(void)
+{
+    const uint8_t *p = receiveBuf;
+    if (transaction.frameLength < 9 || memcmp(p, "$X<", 3)) return;
+    const unsigned len = readLE(p + 6, 2);
+    if (len + 9 > transaction.frameLength || crc8_dvb_s2(0, p + 3, len + 5) != p[len + 8]) return;
+    const unsigned cmd = readLE(p + 4, 2);
+    if (cmd == ASCENT_MSP_HEADER_REQ && len == 4 && readLE(p + 8, 4) == 0) {
+        if (ARMING_FLAG(ARMED) || header.recording) return;
+        if (header.state == HEADER_NONE) header.requested = true;
+        if (header.state == HEADER_READY) {
+            header.offset = 0;
+            header.state = HEADER_SENDING;
+        }
+    } else if (cmd == ASCENT_MSP_HEADER_ACK && len == 9
+        && readLE(p + 8, 4) == header.session && readLE(p + 12, 4) == header.crc) {
+        if (!header.sent || (header.state != HEADER_WAIT_ACK && header.state != HEADER_SENDING)) return;
+        if (p[16] == 0) {
+            header.state = HEADER_READY;
+        } else if (p[16] == 1 && header.state == HEADER_WAIT_ACK) {
+            header.offset = 0;
+            header.state = HEADER_SENDING;
+            debug[7]++;
+        }
+    }
+}
+
 void ascentUpdate(void)
 {
     if (!ascentAvailable) {
@@ -120,6 +233,12 @@ void ascentUpdate(void)
         if (!spiIsBusy(ascentDev)) {
             transaction.state = ASCENT_IDLE;
             transaction.nextFrameUs = now + ASCENT_FRAME_GAP_US;
+            if (transaction.headerEnd && transaction.session == header.session && header.state == HEADER_SENDING) {
+                header.state = HEADER_WAIT_ACK;
+                header.sent = true;
+                header.ackDeadline = now + ASCENT_ACK_TIMEOUT_US;
+            }
+            receiveMessage();
         } else if (cmp32(now, transaction.deadlineUs) >= 0) {
             // Leave the DMA buffers untouched; a late interrupt may still use them.
             ascentAvailable = false;
@@ -128,38 +247,60 @@ void ascentUpdate(void)
         return;
     }
 
-    if (cmp32(now, transaction.nextFrameUs) < 0 || committedHead == ringTail || spiIsBusy(ascentDev)) {
+    if (header.state == HEADER_WAIT_ACK && cmp32(now, header.ackDeadline) >= 0) {
+        header.offset = 0;
+        header.state = HEADER_SENDING;
+        debug[7]++;
+    }
+
+    if (cmp32(now, transaction.nextFrameUs) < 0 || spiIsBusy(ascentDev)) {
         return;
     }
 
-    if (!spiUseSDO_DMA(ascentDev)) {
+    if (!spiUseDMA(ascentDev)) {
         ascentAvailable = false;
         debug[0] = 9;
         return;
     }
 
-    debug[2]++;
+    int length = ASCENT_POLL_BYTES;
+    memset(frameBuf, 0xFF, sizeof(frameBuf));
+    transaction.headerEnd = false;
+    transaction.session = header.session;
+    if (header.state == HEADER_SENDING) {
+        const uint16_t take = MIN(header.length - header.offset, ASCENT_CHUNK - ASCENT_HEADER_META);
+        writeLE(chunkBuf, header.session, 4);
+        writeLE(chunkBuf + 4, header.length, 2);
+        writeLE(chunkBuf + 6, header.offset, 2);
+        writeLE(chunkBuf + 8, header.crc, 4);
+        memcpy(chunkBuf + ASCENT_HEADER_META, header.data + header.offset, take);
+        length = buildFrame(frameBuf, ++transaction.sequence, ASCENT_MSP_HEADER, chunkBuf, take + ASCENT_HEADER_META);
+        header.offset += take;
+        transaction.headerEnd = !take;
+        debug[2]++;
+    } else if (header.state == HEADER_READY && header.recording && committedHead != ringTail) {
+        const uint16_t used = (committedHead - ringTail) & ASCENT_RING_MASK;
+        uint16_t take = MIN(used, (uint16_t)ASCENT_CHUNK);
+        while (take && !isFrameEnd((ringTail + take - 1) & ASCENT_RING_MASK)) {
+            take--;
+        }
+        if (!take) {
+            return;
+        }
+        uint16_t contiguous = MIN(take, (uint16_t)(ASCENT_RING_SIZE - ringTail));
+        memcpy(chunkBuf, &ringBuf[ringTail], contiguous);
+        memcpy(chunkBuf + contiguous, ringBuf, take - contiguous);
 
-    uint16_t used = (committedHead - ringTail) & ASCENT_RING_MASK;
-    uint16_t take = MIN(used, (uint16_t)ASCENT_CHUNK);
-    while (take && !isFrameEnd((ringTail + take - 1) & ASCENT_RING_MASK)) {
-        take--;
+        length = buildFrame(frameBuf, ++transaction.sequence, ASCENT_MSP_DATA, chunkBuf, take);
+        ringTail = (ringTail + take) & ASCENT_RING_MASK;
+        debug[2]++;
     }
-    if (!take) {
-        return;
-    }
-    uint16_t contiguous = MIN(take, (uint16_t)(ASCENT_RING_SIZE - ringTail));
-    memcpy(chunkBuf, &ringBuf[ringTail], contiguous);
-    memcpy(chunkBuf + contiguous, ringBuf, take - contiguous);
-
-    int length = buildFrame(frameBuf, ++transaction.sequence, ASCENT_MSP_DATA, chunkBuf, take);
     transaction.frameLength = (length + 3) & ~3;
     memset(frameBuf + length, 0xFF, transaction.frameLength - length);
-
-    ringTail = (ringTail + take) & ASCENT_RING_MASK;
+    memset(receiveBuf, 0xFF, sizeof(receiveBuf));
 
     segments[0] = (busSegment_t) {
-        .u.buffers = { frameBuf, NULL }, .len = transaction.frameLength, .negateCS = true,
+        .u.buffers = { frameBuf, receiveBuf }, .len = transaction.frameLength, .negateCS = true,
     };
     segments[1] = (busSegment_t) { .len = 0, .negateCS = false };
     transaction.state = ASCENT_SENDING;
@@ -171,7 +312,7 @@ void ascentBeginFrame(void)
 {
     frameStart = ringHead;
     writingFrame = true;
-    droppingFrame = false;
+    droppingFrame = !ascentHeaderReady() || !header.recording;
 }
 
 void ascentEndFrame(void)
@@ -192,6 +333,19 @@ void ascentWrite(const uint8_t *data, int len)
     if (!ascentAvailable || droppingFrame) {
         return;
     }
+    if (header.state == HEADER_BUILDING) {
+        if (len < 0 || len > ASCENT_HEADER_CAPACITY - header.length) {
+            ascentAvailable = false;
+            debug[0] = 10;
+            return;
+        }
+        for (int i = 0; i < len; i++) {
+            header.data[header.length++] = data[i];
+            header.crc = headerCRC(header.crc, data[i]);
+        }
+        return;
+    }
+    if (!ascentHeaderReady() || !header.recording) return;
     for (int i = 0; i < len; i++) {
         if (writingFrame && ((ringHead - frameStart) & ASCENT_RING_MASK) >= ASCENT_CHUNK) {
             droppingFrame = true;
@@ -218,12 +372,14 @@ void ascentWrite(const uint8_t *data, int len)
 
 int ascentWriteFree(void)
 {
+    if (ascentAvailable && header.state == HEADER_BUILDING) return ASCENT_HEADER_CAPACITY - header.length;
     return ascentAvailable ? (ringTail - ringHead - 1) & ASCENT_RING_MASK : 0;
 }
 
 bool ascentFlushed(void)
 {
-    return !ascentAvailable || (!writingFrame && transaction.state == ASCENT_IDLE && ringHead == ringTail);
+    return !ascentAvailable || header.state == HEADER_BUILDING
+        || (!writingFrame && ringHead == ringTail && (transaction.state == ASCENT_IDLE || frameBuf[0] == 0xFF));
 }
 
 bool ascentIsAvailable(void)
@@ -258,6 +414,7 @@ void ascentInit(void)
 
     transaction.state = ASCENT_IDLE;
     transaction.nextFrameUs = micros();
+    ascentCancelLog();
     ascentAvailable = true;
     debug[0] = 7;
 }

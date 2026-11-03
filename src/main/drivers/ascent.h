@@ -26,11 +26,23 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ASCENT_CHUNK 480
+#define ASCENT_TRANSACTION_MAX 256
+#define ASCENT_CHUNK (ASCENT_TRANSACTION_MAX - 9)
 #define ASCENT_RING_SIZE 4096
+#define ASCENT_HEADER_CAPACITY 16384
+#define ASCENT_MSP_DATA 0x5A10
+#define ASCENT_MSP_HEADER 0x5A11
+#define ASCENT_MSP_HEADER_REQ 0x5A12
+#define ASCENT_MSP_HEADER_ACK 0x5A13
 
 void ascentInit(void);
 void ascentUpdate(void);
+void ascentBeginHeader(void);
+void ascentEndHeader(void);
+void ascentCancelLog(void);
+bool ascentTakeHeaderRequest(void);
+bool ascentHeaderReady(void);
+void ascentSetRecording(bool recording);
 void ascentBeginFrame(void);
 void ascentEndFrame(void);
 // Framed writes are committed or dropped as a whole.

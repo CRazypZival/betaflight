@@ -1,7 +1,7 @@
 #include <assert.h>
 #include "../../../tools/SPI_LOG/ESP32blackboxtest/main/ascent_slave.c"
 
-static uint8_t media[16384];
+static uint8_t media[32768];
 static esp_partition_t partition = { .size = sizeof(media) };
 static unsigned writes;
 esp_err_t esp_partition_read(const esp_partition_t *p, uint32_t a, void *d, uint32_t n)
@@ -27,15 +27,38 @@ int spi_slave_get_trans_result(int h, spi_slave_transaction_t **t, int d)
 static void request(uint8_t seq, uint16_t cmd, const uint8_t *p, uint16_t n)
 {
     uint8_t frame[512];
-    msp.flag = seq;
     int length = msp_build(frame, seq, cmd, p, n);
-    frame[2] = '<';
     resp_len = 0;
+    msp.state = P_IDLE;
     for (int i = 0; i < length; i++) msp_feed(frame[i]);
     if (resp_len) {
-        assert(respbuf[3] == seq);
+        assert(!memcmp(respbuf, "$X<", 3));
         assert(crc8_dvb_s2(0, respbuf + 3, resp_len - 4) == respbuf[resp_len - 1]);
     }
+}
+
+static void put_le(uint8_t *p, uint32_t v, unsigned n)
+{ for (unsigned i = 0; i < n; i++) p[i] = v >> (8 * i); }
+
+static uint8_t rawHeader[600];
+static uint32_t expectedCRC;
+static uint8_t seq;
+static void fragment(uint32_t session, unsigned offset, unsigned count)
+{
+    uint8_t p[DATA_MAX];
+    put_le(p, session, 4);
+    put_le(p + 4, sizeof(rawHeader), 2);
+    put_le(p + 6, offset, 2);
+    put_le(p + 8, expectedCRC, 4);
+    memcpy(p + 12, rawHeader + offset, count);
+    request(++seq, ASCENT_HEADER, p, count + 12);
+}
+
+static void assertAck(uint32_t session, unsigned status)
+{
+    assert(resp_len == 18 && read_le(respbuf + 4, 2) == ASCENT_HEADER_ACK);
+    assert(read_le(respbuf + 8, 4) == session && read_le(respbuf + 12, 4) == expectedCRC);
+    assert(respbuf[16] == status);
 }
 
 int main(void)
@@ -43,52 +66,67 @@ int main(void)
     store = &partition;
     capacity = sizeof(media) - HEADER_SIZE - FLASH_SECTOR;
     memset(media, 0xA5, sizeof(media));
-    assert(storage_load());
-    assert(written == 0);
-    assert(((uint32_t *)media)[0] == HDR_MAGIC);
+    assert(storage_load() && !written && ((uint32_t *)media)[0] == HDR_MAGIC);
     puts("PASS storage header initialised");
 
-    uint8_t payload[64];
-    for (unsigned i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)(i * 3);
-    printf("[dbg] full=%d written=%u capacity=%u HEADER=%d\n", storageFull, written, capacity, HEADER_SIZE);
-    unsigned baseline = writes;
-    request(1, ASCENT_DATA, payload, sizeof(payload));
-    assert(resp_len == 9 && memcmp(media + HEADER_SIZE, payload, sizeof(payload)) == 0);
-    request(1, ASCENT_DATA, payload, sizeof(payload));
-    assert(resp_len == 9 && writes == baseline + 1);
-    request(2, ASCENT_DATA, payload, sizeof(payload));
-    assert(writes == baseline + 2 && written == 2 * sizeof(payload));
-    puts("PASS DATA appends once per sequence, replay-safe");
+    uint8_t data[DATA_MAX + 1];
+    memset(data, 0x57, sizeof(data));
+    request(1, ASCENT_DATA, data, 20);
+    assert(!written && !resp_len);
+    for (unsigned i = 0; i < sizeof(rawHeader); i++) rawHeader[i] = i * 7;
+    assert(header_crc32((const uint8_t *)"123456789", 9) == 0xCBF43926U);
+    expectedCRC = header_crc32(rawHeader, sizeof(rawHeader));
+    fragment(100, 0, 235); assert(!resp_len);
+    fragment(100, 470, 130); assert(!resp_len);
+    fragment(100, 600, 0); assertAck(100, 1);
+    assert(!header.valid && !written);
+    puts("PASS missing fragment causes immediate failure ACK with expected CRC; DATA gated");
 
-    uint8_t maximum[DATA_MAX + 1];
-    memset(maximum, 0x57, sizeof(maximum));
-    uint32_t offset = written;
-    request(7, ASCENT_DATA, maximum, DATA_MAX);
-    assert(resp_len == 9 && written == offset + DATA_MAX);
-    assert(memcmp(media + HEADER_SIZE + offset, maximum, DATA_MAX) == 0);
-    request(8, ASCENT_DATA, maximum, DATA_MAX + 1);
-    assert(!resp_len && written == offset + DATA_MAX);
-    puts("PASS maximum DATA payload accepted, oversized payload rejected");
+    fragment(100, 235, 235);
+    header.data[4] ^= 1;
+    fragment(100, 600, 0); assertAck(100, 1);
+    assert(!header.valid && !written);
+    fragment(100, 0, 235);
+    fragment(100, 600, 0); assertAck(100, 0);
+    assert(header.valid && written == sizeof(rawHeader));
+    assert(!memcmp(media + HEADER_SIZE, rawHeader, sizeof(rawHeader)));
+    puts("PASS corrupt complete header fails CRC; retransmission repairs and appends raw header");
 
-    request(3, ASCENT_PING, NULL, 0);
-    assert(resp_len == 17 && memcmp(respbuf + 8, "ASCENT01", 8) == 0);
-    request(4, ASCENT_STATUS, NULL, 0);
-    assert(resp_len == 10 && respbuf[8] == 0);
-    puts("PASS PING magic and STATUS ready");
+    unsigned beforeWrites = writes;
+    fragment(100, 0, 235);
+    fragment(100, 600, 0); assertAck(100, 0);
+    fragment(100, 600, 0); assertAck(100, 0);
+    assert(writes == beforeWrites && written == sizeof(rawHeader));
+    puts("PASS repeated fragments and end packets ACK again without duplicating file header");
 
+    request(8, ASCENT_DATA, data, DATA_MAX);
+    assert(!resp_len && written == sizeof(rawHeader) + DATA_MAX);
+    assert(!memcmp(media + HEADER_SIZE + sizeof(rawHeader), data, DATA_MAX));
+    request(9, ASCENT_DATA, data, DATA_MAX + 1);
+    assert(!resp_len && written == sizeof(rawHeader) + DATA_MAX);
     storageFull = true;
-    uint32_t before = written;
-    request(5, ASCENT_DATA, payload, sizeof(payload));
-    assert(resp_len == 9 && written == before);
-    request(6, ASCENT_STATUS, NULL, 0);
-    assert(resp_len == 10 && respbuf[8] == 1);
-    puts("PASS full storage drops data, keeps ACKing, reports via STATUS");
-
+    request(10, ASCENT_DATA, data, 20);
+    assert(!resp_len && written == sizeof(rawHeader) + DATA_MAX);
     storageFull = false;
-    for (unsigned i = 0; i < 16; i++) {
-        storage_append(payload, 64);
-    }
-    assert(written == before + 16 * 64);
+    puts("PASS DATA is never ACKed; maximum accepted, oversized and full storage dropped");
+
+    fragment(101, 600, 0); assertAck(101, 1);
+    assert(!header.valid);
+    request(11, ASCENT_DATA, data, 20);
+    assert(written == sizeof(rawHeader) + DATA_MAX);
+    fragment(101, 470, 130);
+    fragment(101, 235, 235);
+    fragment(101, 0, 235);
+    fragment(101, 600, 0); assertAck(101, 0);
+    assert(written == 2 * sizeof(rawHeader) + DATA_MAX);
+    puts("PASS new session resets reassembly, accepts out-of-order fragments, gates DATA again");
+
+    uint8_t p[13] = {0};
+    put_le(p, 101, 4); put_le(p + 4, 600, 2); put_le(p + 6, 600, 2); put_le(p + 8, expectedCRC, 4);
+    request(12, ASCENT_HEADER, p, 13); assert(!resp_len);
+    put_le(p + 6, 0, 2); put_le(p + 8, expectedCRC ^ 1, 4);
+    request(13, ASCENT_HEADER, p, 13); assert(!resp_len);
+    puts("PASS inconsistent metadata and out-of-range fragments rejected");
     storage_persist_length();
     uint32_t hdr[2];
     esp_partition_read(store, 0, hdr, sizeof(hdr));

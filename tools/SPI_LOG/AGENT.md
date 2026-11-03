@@ -1,15 +1,66 @@
 # ASCENT：SOC 黑盒子开发记录（agent 交接文档）
 
-更新：2026-10-27。以下历史记录有过期结论，以本节、当前需求和代码为准。
+更新：2026-11-03。以下历史记录有过期结论，以本节、当前需求和代码为准。
 
-## 当前规则：完整日志帧分包（2026-10-27）
+## 当前实现：头确认/重传与未解锁预发（2026-11-03）
+
+- 当前需求：`ASCENT_SPI-MSP通信.md`，线上格式见 `packs/spi-msp.txt`。
+- DATA=0x5A10，HEADER=0x5A11，REQ=0x5A12，ACK=0x5A13；两方向均为 `$X<`。
+- 保持 SPI 8bit、mode 0、异步 DMA、3ms 事务间隔及 CRC 后 4 字节补齐。
+  CS 事务最多 256 字节，MSP payload 最多 247；正文每包 1..n 完整 I/P/S/G/H/E 帧。
+- 黑盒子头单独缓存、分片，缓存上限 16384 字节，超出则停用设备（debug[0]=10）。
+  HEADER 的 session/total/offset/CRC32 占 12 字节，单片最多 235 字节头数据。
+  结束包头数据为空、offset=total、MSP N=12、事务长 24 字节；不是 N=0。
+- ACK N=9：session u32 + 预期完整头 CRC32 u32 + status u8（0 成功，1 失败）。
+  结束包 DMA 完成后开始计时 200ms；失败 ACK 立即重传，超时重传全部缓存头。
+  成功 ACK 才放行正文；正文不 ACK、不重发，头与正文不混包。
+  重复失败 ACK 不打断重传，成功确认后忽略迟到失败 ACK。
+- REQ N=4、u32=0，仅未解锁时提前请求下一次记录的头。重复 REQ 复用会话，
+  配置改变废弃旧确认、换新会话；解锁本身复用已准备的会话。
+  未解锁时可通过 MSP 修改预发阶段的黑盒子配置；每 100ms 及放行正文前检查配置。
+- SPI 主机必须提供时钟：空闲/等 ACK 时发 20 字节 0xFF，MISO 第 0 字节接 REQ/ACK。
+  没有 MSP 查询指令；这类事务是“一次 CS 一个 MSP 包”的例外。
+- blackbox 增加 WAIT_HEADER=16、HEADER_PREPARED=17；记录前不推进正文预测状态，
+  放行后从完整 I 帧开始。保留原有编码、I/P 预测和采样规则。
+  debug[7] 为头重传次数；其余 debug 含义见下面的历史分包记录。
+- 两侧测试 `python3 src/test/unit/ascent_test.py`：28 项通过，ASan/UBSan；
+  `make test_blackbox_unittest test_blackbox_encoding_unittest -j4`：8+4 项通过。
+- F405 + ESP32-S3 实板：故意丢首片，结束后 ACK=1 立即重传；再丢一次成功 ACK，
+  200ms 超时重传，最终成功 ACK 后才收到 DATA，飞控保持响应。
+  临时 RAM 抓取 807 次事务，最大 256 字节；头 5779 字节，正文 727 包/85861 字节。
+  MSP CRC/长度错误和 seq 缺口均为 0；blackbox-tools 解码 I=115、P=2852、S=1，
+  无无效帧或跨包帧。G/H/E 本次未由实板生成；不代表高采样率无损。
+  证据：`/tmp/ascent-bench-capture.{serial,bbl,decode,summary.json}`。
+- 未解锁预发后用 MSP 将采样率 1/4→1/2→1/4，配置回读正确、三次不同会话，
+  状态均为 17；复位 ESP 再 REQ，沿用最后会话。ESP 保持复位 3 秒，
+  USB 响应 4..21ms、debug[0]=7；未解锁电机。证据：`/tmp/ascent-config-test.log`。
+- 本机串口：ESP `/dev/cu.usbserial-A5069RR4`，F405 `/dev/cu.usbmodem0x80000001`；
+  烧录 ESP 复用 460800。F405 PB3/PB4/PB5/PC14 → ESP GPIO12/11/10/13，共地 3.3V。
+- 交付目标已更名 CADDXG473-bbt；不烧录、不实测 G473，由接收方测试。
+  固件 `packs/betaflight_2026.6.2_STM32G474_CADDXG473-bbt.hex`，内嵌时间 Nov 3 2026 15:46:15，
+  SHA256：`38cedcf68a6084e6066125d2a1ace22f1f52f8f8a59c758031e19c6f00299fbe`。
+  G473 RAM 102048/126976、CCM 2520/4096、FLASH1 441165/507904 字节。
+  F405 实测 BIN SHA256：`87326d38a9c123920caa9b89fe70a21b4519a2980f1710925afe0f657c676933`。
+- `packs/` 同步两侧正式源码；临时故障注入/RAM 抓取工程只在 `/tmp/ascent-esp-bench`。
+  ESP 参考实现本地模拟 VTX+VRX；正式 VTX 只能转发 VRX 的 ACK。
+  参考实现的阻塞 flash 写入仍可能漏收；成功 ACK 表示头收齐且 CRC 正确，不保证介质写入成功。
+- 已恢复正式 ESP 固件；ALWAYS、1/4 下连续回读 16 秒，状态 RUNNING、DMA 正常，
+  两项整帧丢弃计数为 0，USB 响应约 3..22ms。ESP 重启后持久化长度 2852552，
+  起始为 1661712 字节；只证明接收落盘，不保证完整无损。
+  证据：`/tmp/ascent-production{.log,-debug.log,-restored.log}`。
+- 原配置备份 `/tmp/ascent-f405-config-before.txt`；最终已保存并回读 NORMAL、1/4、
+  LED_STRIP 与原 4 个 LED 配置，飞控状态 17（正式 ESP 的启动 REQ 预发头），DMA 正常。
+  回读 `/tmp/ascent-final-readback.log`；全程未解锁电机。临时路径可能被系统清理。
+
+## 历史规则：256 字节事务、完整日志帧分包（2026-10-29）
 
 - 用户要求仅修改分包，保留 blackbox 编码、I/P 预测、I 帧周期和采样规则。
 - 一次 SPI CS 事务 = 一个 MSP DATA 包；数据阶段每个包含 1..n 个完整 I/P/S/G/H/E 帧。
   日志头仍可分段，已有 CACHE_FLUSH 保证日志头发完后才进入数据阶段。
-- payload 上限由 256 改为 480 字节；含 MSP 和现有补齐后最大 492 字节，ESP 接收缓冲仍为 512。
+- SPI 保持 8bit。单次 CS 事务最多 256 字节，包含 MSP 头、CRC 和现有补齐；
+  payload 上限 247 字节，ESP 接收缓冲同步为 256。编码、预测和采样规则不改。
 - 驱动使用帧边界位图和提交指针；帧未结束不发布，发送可跨物理环形回绕，不能跨逻辑帧。
-  帧超过 480 字节或缓冲不足时回滚整帧，不泄漏部分字节，不增加自定义日志编码。
+  帧超过 247 字节或缓冲不足时回滚整帧，不泄漏部分字节，不增加自定义日志编码。
 - 异步 DMA、常驻段表/缓冲、3ms 间隔、CRC、命令号和现有 4 字节补齐均保留。
   之前讨论的不补齐/ESP 禁用 DMA 未实施，本轮也不改。
 - debug[0] 7 就绪/8 DMA 超时/9 无 DMA；debug[2] 提交包数；debug[3] 缓冲不足；
@@ -20,11 +71,45 @@
 - 回归：ascent_test.py 两侧 20 项通过（ASan/UBSan、延迟 DMA）；blackbox 8 项、encoding 4 项通过。
 - 两款飞控与 ESP-IDF 5.4.3 工程编译通过。G473 未烧板、未实测。
 - 当前交付固件为 `packs/betaflight_2026.6.2_STM32G474_CADDXG473-balckboxtest.hex`，SHA256：
-  `e260cebd7211fe898913e97ec7f8c6847fa0bb1796dddc66a6bb7ed0b78438b9`。
-  已按用户要求刷新构建时间戳为 `Oct 27 2026 13:37:36`，代码未变，未烧板。
+  `70116b0e236ef7e76cd30a5fb63c2c3a3113a74addf5e26504e1b942c8bf4b73`。
+  构建时间戳为 `Oct 29 2026 11:46:00`，G473 未烧板。
   旧的无 `-balckboxtest` 后缀固件已从交接包移除。
 
-### F405 实测（2026-10-27）
+### F405 实测：256 字节事务（2026-10-29）
+
+- ALWAYS 1/4（约 800Hz）运行 50 秒，USB MSP 全程响应，RUNNING、debug[0]=7，
+  debug[3]=0、debug[6]=0；1/2（约 1600Hz）运行 50 秒同样响应，DMA 正常，
+  debug[6]=0，但 debug[3] 增长至 1205（45 秒采样），存在整帧丢弃。
+  1/1（约 3200Hz）同样运行 50 秒，USB 全程响应、DMA 正常、debug[6]=0，
+  debug[3] 大量增长且 int16 回绕，不能把负值当成零丢弃。
+- ESP 临时固件仅在 `/tmp/spi-esp-capture`，先 RAM 保存前 128KiB CS 事务再导出，
+  绕开正式 ESP 阻塞 flash 写入。每次事务验证长度、MSP、CRC、补齐和序号。
+  用 blackbox-tools `d89f96b983d0f5c8f053acf003ee2998b02b5b0f` 解码并比较包/帧边界：
+
+  | 配置 | 连续包数 | payload 字节 | 解码日志帧数 | 跨包帧 | 每包最多帧 |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | 1/4（约 800Hz） | 988 | 117754 | 3868 | 0 | 5 |
+  | 1/2（约 1600Hz） | 545 | 123808 | 4119 | 0 | 8 |
+  | 1/1（约 3200Hz） | 547 | 123459 | 3406 | 0 | 9 |
+
+  上述抓取最大事务均为 256 字节，CRC/长度错误 0、序号缺口 0，只有 I/P/S 帧。
+  1600Hz 抓取为开始阶段，不能代替持续 50 秒的缓冲丢弃计数；不保证该档无损。
+  3200Hz 解码主帧约 1371Hz，解码器报告 763 次循环不可读，存在预测失步；
+  表中边界只统计成功解码帧，不代表全量日志可解码或全部采样均有输出。
+  G/H/E 未在本次实板生成，编码入口的边界封装沿用原实现。
+  解码器的未记录迭代包含降采样，不能直接当成 SPI 丢包数。
+- 原始证据 `/tmp/spi256-1-{4,2,1}.serial/.bbl/.ends/.decode/.json/.summary`；
+  备份配置 `/tmp/spi256-f405-before.txt`。临时路径可能被系统清理。
+- F405 实测固件 `obj/betaflight_CADDXF405WING-balckboxtest.bin` SHA256：
+  `3c4760e1ae048c4da2c971c16fdd73b9d42dbd7a2c0faf52e9c70e3dfc81c9ec`。
+- 已恢复正式 ESP 固件并在 1/4 档记录 15 秒：飞控 RUNNING、DMA 正常，
+  两项丢弃计数为 0；storage 持久化长度从 611763 增至 864881 字节。
+  这只证明接收落盘，不证明参考实现无损。证据 `/tmp/spi256-production.*`、
+  `/tmp/spi256-storage-{before,after}.bin`。
+- 最终已保存 NORMAL、1/4 和原 LED 配置，回读见 `/tmp/spi256-final.restored`；
+  全程未解锁电机。协议、两侧参考源码和上述 G473 hex 已同步 `packs/`。
+
+### 历史 F405 实测：480 字节 payload（2026-10-27，不代表当前 256 字节事务）
 
 - 三档分别 ALWAYS 运行 50 秒，USB MSP 全程响应，状态 RUNNING，debug[0]=7、debug[6]=0。
   800/1600Hz 档 debug[3]=0；3200Hz 档缓冲不足计数增长，现有发送调度/3ms 间隔不能保证无损。
