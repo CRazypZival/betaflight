@@ -151,6 +151,8 @@ blackbox_encoding_unittest_SRC :=  \
 		$(USER_DIR)/common/printf.c \
 		$(USER_DIR)/common/typeconversion.c
 
+blackbox_unittest_DEFINES := USE_ASCENT
+
 cli_unittest_SRC := \
 		$(USER_DIR)/cli/cli.c \
 		$(USER_DIR)/common/crc.c \

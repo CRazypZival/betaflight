@@ -29,6 +29,10 @@ README.pdf
 !/tools/SPI_LOG/AGENT.md
 !/tools/SPI_LOG/ASCENT_需求.txt
 !/tools/SPI_LOG/msp_tool.py
+!/tools/SPI_LOG/analyze_bbl.py
+!/tools/SPI_LOG/test_analyze_bbl.py
+!/tools/SPI_LOG/bbl_decoder.LICENSE
+!/tools/SPI_LOG/analyze_bbl.txt
 !/tools/SPI_LOG/ESP32blackboxtest/
 /tools/SPI_LOG/ESP32blackboxtest/*
 !/tools/SPI_LOG/ESP32blackboxtest/CMakeLists.txt

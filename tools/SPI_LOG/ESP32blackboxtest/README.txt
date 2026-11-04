@@ -1,4 +1,4 @@
-ESP32-S3 ASCENT SPI 日志接收参考实现（2026-11-03）
+ESP32-S3 ASCENT SPI 日志接收参考实现（2026-11-04）
 
 接线：F405 PB3→GPIO12 SCK，PB4→GPIO11 MISO，PB5→GPIO10 MOSI，PC14→GPIO13 CS。
 共地、3.3V、SPI 8bit、mode 0、MSB first。BF 配置上限 8MHz，F405 实际 5.25MHz。
@@ -20,7 +20,8 @@ DATA(0x5A10)仅在头校验通过后保存，不回ACK；头和正文分包，�
 一次CS最多256字节，payload最多247；HEADER每片最多235字节头数据。
 CRC后0..3字节0xFF补齐；空闲/等ACK时FC发20字节0xFF提供时钟，接收端忽略。
 REQ/ACK提前放在MISO缓冲第0字节，后面补0xFF。两方向均为$X<，CRC8规则相同。
-单帧超过247字节或FC缓冲不足时整帧丢弃；编码和I/P规则不变。
+单帧超过247字节或FC缓冲不足时整帧丢弃；编码和预测不变。
+FC仅ASCENT的I帧频率约为原版2.5倍，P换成I，总采样率不增加；接收端按原格式保存。
 完整协议见交付包spi-msp.txt。PING/STATUS仅保留诊断，FC不使用。
 
 storage 分区地址 0x210000，大小 14614528 字节。

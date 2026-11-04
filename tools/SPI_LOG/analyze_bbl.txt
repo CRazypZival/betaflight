@@ -1,0 +1,57 @@
+BBL 快速检查
+
+需要 Python 3.9+，仅标准库。无需安装依赖、无需联网。
+只需分享 analyze_bbl.py 一个文件，解码器已内置，其他文件不影响运行。
+
+分析一份或多份：
+  python3 tools/SPI_LOG/analyze_bbl.py /Users/cr/Downloads/AscentG0017.bbl
+  python3 tools/SPI_LOG/analyze_bbl.py /Users/cr/Downloads/AscentG0016.bbl /Users/cr/Downloads/AscentG0017.bbl
+
+输出 JSON：
+  python3 tools/SPI_LOG/analyze_bbl.py --json /Users/cr/Downloads/AscentG0017.bbl > report.json
+
+交接包内使用：进入 bbl-analyzer 目录，命令中的脚本路径改成 analyze_bbl.py。
+
+看什么：
+  头声明 / Explorer：配置速率 / Explorer 按有效主帧及有效时长算出的速率。
+  LEADING_P：正文未从 I 帧开始；前面的 P 帧无法独立解码。
+  BACKWARD_I：原始 I 帧时间或迭代号倒退，检查乱序、旧缓存、会话混入。
+  LARGE_I_JUMP：时间跳变 >=10 秒或迭代号跳变 >=5000，超过 Explorer 连续性限制。
+  BACKWARD_VALID：Explorer 接受的主帧出现倒退，可能已有 P 帧预测失步。
+  INVALID_MAIN_RUN：连续不可解码主帧，给出开始/末尾偏移和帧数。
+  CORRUPT_FRAMES：解码器检测到损坏或截断。
+  BAD_LOG_RATE：复现 Explorer 的 >5% 频率偏差判断。
+  COUNTER_WRAP：疑似 32 位回绕，不直接当作旧数据。
+  RAW_I_UNSUPPORTED：I 帧前两字段不是绝对 unsigned VB，跳过独立时间检查。
+  NO_VALID_MAIN / PARSE_ERROR：无可用正文 / 头或正文解析失败。
+  UNSUPPORTED_FORMAT：不支持的编码或时间字段定义，不能给出完整检查结论。
+
+offset 是原文件的十进制字节偏移，从 0 开始；end 不包含末尾字节。
+deltaTimeUs 单位微秒；负数表示倒退。每类最多列 8 个例子，count 是总次数。
+多个标准文件头按独立日志解析；不会沿用上一段的预测状态。
+缺少结束标记只提示，不单独判错，正常分段文件也可能没有结束标记。
+非解码所需的头字段直接忽略。
+
+注意：
+  不修改原文件，不自动修复。
+  速率使用 Explorer 公式（先将陀螺仪速率取整）；短片段或大量失步会让结果失真。
+  正常 LOGGING_RESUME 暂停时长按 Explorer 规则扣除。
+  P 帧依赖历史预测；解析器接受不代表内容一定正确。无线丢包可能使数值失真。
+  本工具只重建时间和迭代号，不导出或校验各传感器数值的合理性。
+  支持字段编码 0/1/3/6/7/8/9/10、I/P/S/G/H/E；主帧前两字段须为 loopIteration,time。
+  编码 10 按 Blackbox 位布局解析；除此之外，连续性及速率判断对齐固定版 Explorer。
+  BBL 没有 SPI 序号，不能精确统计无线丢包，也不能只凭文件确定 FC/VTX/VRX 谁出错。
+  计数器回绕只作提示；Explorer 自身仍可能拒绝回绕后的帧。
+
+退出码：0 未发现所检查的异常；1 检出异常；2 读取/命令错误。
+
+自检：
+  python3 -m unittest discover -s tools/SPI_LOG -p test_analyze_bbl.py -v
+
+解码器来源：
+  https://github.com/betaflight/blackbox-log-viewer
+  commit e179902df4e38f24d4b61f114bf856a196c995be
+  analyze_bbl.py 内置从其 flightlog_parser.js、datastream.js、decoders.js 移植的解码及连续性规则。
+  Python 直接解码，不调用 Node、JavaScript 引擎或外部程序。
+  5 份真实日志的有效帧、失步统计、速率和异常偏移已与原解析器对照一致。
+  GPL-3.0-or-later，完整许可证见 bbl_decoder.LICENSE。

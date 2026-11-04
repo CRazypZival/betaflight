@@ -50,7 +50,7 @@ extern "C" {
     #include "sensors/gyro.h"
 
     extern int16_t blackboxIInterval;
-    extern int16_t blackboxPInterval;
+    extern int8_t blackboxPInterval;
 }
 
 #include "unittest_macros.h"
@@ -330,6 +330,98 @@ TEST(BlackboxTest, Test_CalculateRates)
 }
 
 
+class BlackboxAscentTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        blackboxConfigMutable()->device = BLACKBOX_DEVICE_ASCENT;
+        blackboxConfigMutable()->fields_disabled_mask = 0;
+    }
+
+    void TearDown() override
+    {
+        blackboxConfigMutable()->device = BLACKBOX_DEVICE_NONE;
+    }
+};
+
+TEST_F(BlackboxAscentTest, ReplacesSamplesWithoutAddingFrames)
+{
+    for (const uint32_t looptime : {125U, 250U, 312U, 500U, 1000U}) {
+        for (unsigned rate = 0; rate <= BLACKBOX_RATE_16TH; rate++) {
+            targetPidLooptime = looptime;
+            blackboxConfigMutable()->sample_rate = rate;
+            blackboxInit();
+            const unsigned sampleInterval = 1U << rate;
+            const unsigned originalInterval = 32000 / looptime;
+            ASSERT_NE(0, blackboxPInterval);
+            EXPECT_EQ(sampleInterval, blackboxPInterval);
+            EXPECT_EQ(0U, blackboxIInterval % sampleInterval);
+            EXPECT_EQ(originalInterval * 256, blackboxSInterval);
+            EXPECT_LE(abs(blackboxIInterval - originalInterval * 0.4), sampleInterval * 0.5);
+            unsigned mainFrames = 0, iFrames = 0;
+            const unsigned loops = blackboxIInterval * 100;
+            for (unsigned loop = 0; loop < loops; loop++) {
+                const bool iFrame = blackboxShouldLogIFrame();
+                const bool mainFrame = iFrame || blackboxShouldLogPFrame();
+                EXPECT_EQ(loop % sampleInterval == 0, mainFrame);
+                EXPECT_EQ(loop % blackboxIInterval == 0, iFrame);
+                mainFrames += mainFrame;
+                iFrames += iFrame;
+                blackboxAdvanceIterationTimers();
+            }
+            EXPECT_EQ(loops / sampleInterval, mainFrames);
+            EXPECT_EQ(100U, iFrames);
+        }
+    }
+}
+
+TEST_F(BlackboxAscentTest, OtherDevicesKeepOriginalIntervals)
+{
+    targetPidLooptime = 312;
+    blackboxConfigMutable()->sample_rate = BLACKBOX_RATE_QUARTER;
+    for (const auto device : {BLACKBOX_DEVICE_FLASH, BLACKBOX_DEVICE_SDCARD, BLACKBOX_DEVICE_SERIAL}) {
+        blackboxConfigMutable()->device = device;
+        blackboxInit();
+        EXPECT_EQ(102, blackboxIInterval);
+        EXPECT_EQ(4, blackboxPInterval);
+        EXPECT_EQ(26112, blackboxSInterval);
+        for (unsigned loop = 0; loop < 1020; loop++) {
+            EXPECT_EQ(loop % 102 == 0, blackboxShouldLogIFrame());
+            EXPECT_EQ((loop % 102) % 4 == 0, blackboxShouldLogPFrame());
+            blackboxAdvanceIterationTimers();
+        }
+    }
+}
+
+TEST_F(BlackboxAscentTest, LowRateDoesNotAddSamples)
+{
+    targetPidLooptime = 2000;
+    blackboxConfigMutable()->sample_rate = BLACKBOX_RATE_16TH;
+    blackboxInit();
+    EXPECT_EQ(16, blackboxIInterval);
+    EXPECT_EQ(16, blackboxPInterval);
+    EXPECT_EQ(4096, blackboxSInterval);
+
+    targetPidLooptime = 4000;
+    blackboxInit();
+    EXPECT_EQ(8, blackboxIInterval);
+    EXPECT_EQ(0, blackboxPInterval);
+    EXPECT_EQ(2048, blackboxSInterval);
+}
+
+TEST_F(BlackboxAscentTest, GpsHomeRetainsLegacyClock)
+{
+    targetPidLooptime = 1600;
+    blackboxConfigMutable()->sample_rate = BLACKBOX_RATE_16TH;
+    GPS_home_llh = {};
+    blackboxInit();
+    for (unsigned loop = 0; loop < 20 * 260; loop++) {
+        const bool legacyHome = (loop % 20) % 16 == 10 && (loop / 20) % 128 == 0;
+        EXPECT_EQ(legacyHome, blackboxShouldLogGpsHomeFrame());
+        blackboxAdvanceIterationTimers();
+    }
+}
+
 // STUBS
 extern "C" {
 
@@ -375,6 +467,17 @@ void serialWrite(serialPort_t *, uint8_t) {}
 uint32_t serialTxBytesFree(const serialPort_t *) {return 0;}
 bool isSerialTransmitBufferEmpty(const serialPort_t *) {return false;}
 bool featureIsEnabled(uint32_t) {return false;}
+void ascentBeginFrame(void) {}
+void ascentEndFrame(void) {}
+void ascentWriteByte(uint8_t) {}
+void ascentBeginHeader(void) {}
+void ascentEndHeader(void) {}
+void ascentCancelLog(void) {}
+bool ascentTakeHeaderRequest(void) { return false; }
+bool ascentHeaderReady(void) { return true; }
+bool ascentIsAvailable(void) { return true; }
+void ascentSetRecording(bool) {}
+timeUs_t micros(void) { return 0; }
 void mspSerialReleasePortIfAllocated(serialPort_t *) {}
 const serialPortConfig_t *findSerialPortConfig(serialPortFunction_e ) {return NULL;}
 serialPort_t *findSharedSerialPort(uint16_t , serialPortFunction_e ) {return NULL;}

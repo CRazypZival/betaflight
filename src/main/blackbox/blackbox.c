@@ -445,6 +445,13 @@ static uint32_t blackboxIteration;
 static uint16_t blackboxLoopIndex;
 static uint16_t blackboxPFrameIndex;
 static uint16_t blackboxIFrameIndex;
+#if defined(USE_ASCENT) && defined(USE_GPS)
+static struct {
+    uint16_t loopIndex;
+    uint16_t pFrameIndex;
+    uint16_t iFrameIndex;
+} ascentGpsTimers;
+#endif
 // number of flight loop iterations before logging I-frame
 // typically 32 for 1kHz loop, 64 for 2kHz loop etc
 STATIC_UNIT_TESTED int16_t blackboxIInterval = 0;
@@ -1102,6 +1109,27 @@ static void blackboxResetIterationTimers(void)
     blackboxIFrameIndex = 0;
     blackboxPFrameIndex = 0;
     blackboxSlowFrameIterationTimer = 0;
+#if defined(USE_ASCENT) && defined(USE_GPS)
+    memset(&ascentGpsTimers, 0, sizeof(ascentGpsTimers));
+#endif
+}
+
+static void blackboxSetLoggingIntervals(void)
+{
+    blackboxIInterval = (uint16_t)(32000 / targetPidLooptime);
+    blackboxPInterval = 1 << blackboxConfig()->sample_rate;
+    if (blackboxPInterval > blackboxIInterval) {
+        blackboxPInterval = 0;
+    }
+    blackboxSInterval = blackboxIInterval * 256;
+#ifdef USE_ASCENT
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && blackboxPInterval) {
+        // Round the 2/5 interval to whole samples so I frames replace P frames.
+        const unsigned divisor = 5 * blackboxPInterval;
+        const unsigned samples = MAX(1U, (2U * blackboxIInterval + divisor / 2) / divisor);
+        blackboxIInterval = samples * blackboxPInterval;
+    }
+#endif
 }
 
 #ifdef USE_ASCENT
@@ -1148,10 +1176,7 @@ static void blackboxStart(void)
         ascentBeginHeader();
         ascentLogStarted = false;
         ascentInitialGpsHome = true;
-        blackboxIInterval = (uint16_t)(32000 / targetPidLooptime);
-        blackboxPInterval = 1 << blackboxConfig()->sample_rate;
-        if (blackboxPInterval > blackboxIInterval) blackboxPInterval = 0;
-        blackboxSInterval = blackboxIInterval * 256;
+        blackboxSetLoggingIntervals();
         blackboxHighResolutionScale = blackboxConfig()->high_resolution ? 10.0f : 1.0f;
         ascentConfigHash = blackboxAscentConfigHash();
         ascentConfigCheckUs = micros();
@@ -2050,13 +2075,23 @@ STATIC_UNIT_TESTED bool blackboxShouldLogIFrame(void)
 #ifdef USE_GPS
 STATIC_UNIT_TESTED bool blackboxShouldLogGpsHomeFrame(void)
 {
+    uint16_t pFrameIndex = blackboxPFrameIndex;
+    uint16_t iFrameIndex = blackboxIFrameIndex;
+    int16_t iInterval = blackboxIInterval;
+#ifdef USE_ASCENT
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
+        pFrameIndex = ascentGpsTimers.pFrameIndex;
+        iFrameIndex = ascentGpsTimers.iFrameIndex;
+        iInterval = blackboxSInterval / 256;
+    }
+#endif
     if ((
 #ifdef USE_ASCENT
          (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && ascentInitialGpsHome) ||
 #endif
          GPS_home_llh.lat != gpsHistory.GPS_home.lat
          || GPS_home_llh.lon != gpsHistory.GPS_home.lon
-         || (blackboxPFrameIndex == blackboxIInterval / 2 && blackboxIFrameIndex % 128 == 0))
+         || (pFrameIndex == iInterval / 2 && iFrameIndex % 128 == 0))
         && isFieldEnabled(FIELD_SELECT(GPS))) {
         return true;
     }
@@ -2077,6 +2112,18 @@ STATIC_UNIT_TESTED void blackboxAdvanceIterationTimers(void)
     } else if (++blackboxPFrameIndex >= blackboxPInterval) {
         blackboxPFrameIndex = 0;
     }
+#if defined(USE_ASCENT) && defined(USE_GPS)
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
+        // Keep GPS timing on the original 32 ms clock.
+        if (++ascentGpsTimers.loopIndex >= blackboxSInterval / 256) {
+            ascentGpsTimers.loopIndex = 0;
+            ascentGpsTimers.iFrameIndex++;
+            ascentGpsTimers.pFrameIndex = 0;
+        } else if (++ascentGpsTimers.pFrameIndex >= blackboxPInterval) {
+            ascentGpsTimers.pFrameIndex = 0;
+        }
+    }
+#endif
 }
 
 // Called once every FC loop in order to log the current state
@@ -2431,22 +2478,13 @@ void blackboxInit(void)
 {
     blackboxResetIterationTimers();
 
-    // an I-frame is written every 32ms
-    // blackboxUpdate() is run in synchronisation with the PID loop
-    // targetPidLooptime is 1000 for 1kHz loop, 500 for 2kHz loop etc, targetPidLooptime is rounded for short looptimes
-    blackboxIInterval = (uint16_t)(32 * 1000 / targetPidLooptime);
-
-    blackboxPInterval = 1 << blackboxConfig()->sample_rate;
-    if (blackboxPInterval > blackboxIInterval) {
-        blackboxPInterval = 0; // log only I frames if logging frequency is too low
-    }
+    blackboxSetLoggingIntervals();
 
     if (blackboxConfig()->device) {
         blackboxSetState(BLACKBOX_STATE_STOPPED);
     } else {
         blackboxSetState(BLACKBOX_STATE_DISABLED);
     }
-    blackboxSInterval = blackboxIInterval * 256; // S-frame is written every 256*32 = 8192ms, approx every 8 seconds
 
     blackboxHighResolutionScale = blackboxConfig()->high_resolution ? 10.0f : 1.0f;
 }
