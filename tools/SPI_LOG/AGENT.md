@@ -1,6 +1,32 @@
 # ASCENT：SOC 黑盒子开发记录（agent 交接文档）
 
-更新：2026-11-04。以下历史记录有过期结论，以本节、当前需求和代码为准。
+更新：2026-11-09。以下历史记录有过期结论，以本节、当前需求和代码为准。
+
+## CADDXNEXUS 上锁后无MSP回复（2026-11-09）
+
+- UART4经CMSIS-DAP双向连接电脑，替代VTX；USB同时查询MSP_STATUS/STATUS_EX。
+  USB `/dev/cu.usbmodem2074319F59461`，UART4 `/dev/cu.usbmodem11201`，115200。
+  UART4配置131073（MSP+VTX_MSP）；实机blackbox_device=ASCENT、osd_stat_bitmask=14124。
+- 原固件Nov 9 2026 17:39:55：解锁两端ARM=1，上锁时USB回复和UART4 OSD同时停止。
+  不是仅VTX识别失败。未接SWD，未取得Fault寄存器现场。
+- 定位：`osdGetBlackboxStatusString()` 未处理ASCENT容量，设备就绪时除以0。
+  原ELF的`osdRenderStatsContinue`在0x08048612生成UDF #255，触发异常。
+  关闭OSD可正常上锁；恢复OSD、仅清除黑盒子统计bit12（14124→10028）也正常。
+- 修复`src/main/osd/osd.c`：无本地容量的设备显示OK/FAULT；容量为0时禁止除法。
+  FLASH/SD有有效容量时保留百分比。没有改变UART MSP的ARM状态格式。
+- OSD单测25项通过，含ASCENT就绪/不可用的上锁统计；CADDXNEXUS编译通过。
+  固件`obj/betaflight_2026.6.2_STM32G474_CADDXNEXUS.hex`，Nov 9 2026 18:00:20，
+  SHA256 `c38aa65cdfc96e37df6c6b820947b5abfcc651460cd5e62243a8a81040637aaf`。
+- 原配置 `/tmp/nexus-config-before-20261109.txt`；抓包
+  `/tmp/nexus-uart4-{arm-test,osd-off,blackbox-stat-off}-20261109.jsonl`。
+  本轮针对CADDXNEXUS；旧packs中的G473固件及参考包尚未同步此OSD修复。
+- 修复固件已DFU烧入CADDXNEXUS，回读版本18:00:20；DFU写满后退出阶段返回
+  get_status错误，设备已正常启动到新版本。已恢复OSD及原统计掩码14124。
+- 修复后用户操作两轮解锁/上锁，USB/UART4的101、150回复均为0→1→0→1→0。
+  第二次上锁后继续观察约49秒，两端持续响应；每端每类状态包372个，CRC错误0，
+  UART4收到3105个DisplayPort包，黑盒子统计出现OK。未连接真实VTX，不代表录像端已复测。
+  证据 `/tmp/nexus-uart4-fixed-20261109.jsonl`；最终配置
+  `/tmp/nexus-final-config-20261109.txt`。用户手动控制解锁，全程脚本仅查询状态。
 
 ## 当前实现：ASCENT I帧频率约2.5倍（2026-11-04）
 

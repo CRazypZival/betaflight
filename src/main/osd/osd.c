@@ -774,10 +774,11 @@ static void osdGetBlackboxStatusString(char * buff)
 #endif
 
     default:
-        break;
+        tfp_sprintf(buff, storageDeviceIsWorking ? "OK" : "FAULT");
+        return;
     }
 
-    if (storageDeviceIsWorking) {
+    if (storageDeviceIsWorking && storageTotal > 0) {
         const uint16_t storageUsedPercent = (storageUsed * 100) / storageTotal;
         tfp_sprintf(buff, "%d%%", storageUsedPercent);
     } else {

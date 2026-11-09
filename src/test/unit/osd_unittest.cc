@@ -111,6 +111,7 @@ extern "C" {
     int32_t simulationVerticalSpeed;
     uint16_t simulationCoreTemperature;
     bool simulationGpsHealthy;
+    bool simulationBlackboxWorking;
 }
 
 uint32_t simulationFeatureFlags = FEATURE_GPS;
@@ -145,6 +146,8 @@ void setDefaultSimulationState()
     simulationVerticalSpeed = 0;
     simulationCoreTemperature = 0;
     simulationGpsHealthy = false;
+    simulationBlackboxWorking = true;
+    blackboxConfigMutable()->device = BLACKBOX_DEVICE_NONE;
 
     rcData[PITCH] = 1500;
 
@@ -1506,6 +1509,27 @@ TEST_F(OsdTest, TestBatteryUsageCapacityZero)
     
 }
 
+TEST_F(OsdTest, TestDisarmWithStreamingBlackbox)
+{
+    osdAnalyzeActiveElements();
+    blackboxConfigMutable()->device = BLACKBOX_DEVICE_ASCENT;
+    osdStatSetState(OSD_STAT_BLACKBOX, true);
+    doTestArm();
+    doTestDisarm();
+    displayPortTestBufferSubstring(22, 8, "OK");
+}
+
+TEST_F(OsdTest, TestDisarmWithUnavailableStreamingBlackbox)
+{
+    osdAnalyzeActiveElements();
+    blackboxConfigMutable()->device = BLACKBOX_DEVICE_ASCENT;
+    simulationBlackboxWorking = false;
+    osdStatSetState(OSD_STAT_BLACKBOX, true);
+    doTestArm();
+    doTestDisarm();
+    displayPortTestBufferSubstring(22, 8, "FAULT");
+}
+
 // STUBS
 extern "C" {
     bool featureIsEnabled(uint32_t f) { return simulationFeatureFlags & f; }
@@ -1597,7 +1621,7 @@ extern "C" {
     }
 
     bool isBlackboxDeviceWorking() {
-        return true;
+        return simulationBlackboxWorking;
     }
 
     bool isBlackboxDeviceFull() {
