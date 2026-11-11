@@ -43,8 +43,12 @@ void ascentCancelLog(void);
 bool ascentTakeHeaderRequest(void);
 bool ascentHeaderReady(void);
 void ascentSetRecording(bool recording);
+bool ascentNeedsIFrame(void);
+void ascentForceIFrame(void);
+void ascentFlushPacket(void);
+bool ascentBeginRebase(void);
 void ascentBeginFrame(void);
-void ascentEndFrame(void);
+bool ascentEndFrame(void);
 // Framed writes are committed or dropped as a whole.
 void ascentWrite(const uint8_t *data, int len);
 int ascentWriteFree(void);

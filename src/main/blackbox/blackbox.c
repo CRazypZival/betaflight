@@ -445,12 +445,8 @@ static uint32_t blackboxIteration;
 static uint16_t blackboxLoopIndex;
 static uint16_t blackboxPFrameIndex;
 static uint16_t blackboxIFrameIndex;
-#if defined(USE_ASCENT) && defined(USE_GPS)
-static struct {
-    uint16_t loopIndex;
-    uint16_t pFrameIndex;
-    uint16_t iFrameIndex;
-} ascentGpsTimers;
+#ifdef USE_ASCENT
+static uint32_t ascentLastMainIteration;
 #endif
 // number of flight loop iterations before logging I-frame
 // typically 32 for 1kHz loop, 64 for 2kHz loop etc
@@ -677,7 +673,7 @@ static void blackboxSetState(blackboxState_e newState)
     blackboxState = newState;
 }
 
-static void writeIntraframe(void)
+static bool writeIntraframe(void)
 {
     blackboxMainState_t *blackboxCurrent = blackboxHistory[0];
 
@@ -817,7 +813,7 @@ static void writeIntraframe(void)
     }
 #endif
 
-    blackboxEndFrame();
+    if (!blackboxEndFrame()) return false;
 
     //Rotate our history buffers:
 
@@ -829,6 +825,32 @@ static void writeIntraframe(void)
     blackboxHistory[0] = ((blackboxHistory[0] - blackboxHistoryRing + 1) % 3) + blackboxHistoryRing;
 
     blackboxLoggedAnyFrames = true;
+#ifdef USE_ASCENT
+    ascentLastMainIteration = blackboxIteration;
+#endif
+    return true;
+}
+
+static bool blackboxEndAuxiliaryFrame(void)
+{
+    if (blackboxEndFrame()) return true;
+#ifdef USE_ASCENT
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && ascentBeginRebase()) {
+        blackboxMainState_t *current = blackboxHistory[0];
+        blackboxMainState_t *last = blackboxHistory[1];
+        blackboxMainState_t *previous = blackboxHistory[2];
+        const uint32_t iteration = blackboxIteration;
+        blackboxHistory[0] = last;
+        blackboxIteration = ascentLastMainIteration;
+        const bool accepted = writeIntraframe();
+        blackboxHistory[0] = current;
+        blackboxHistory[1] = last;
+        blackboxHistory[2] = accepted ? last : previous;
+        blackboxIteration = iteration;
+        return accepted;
+    }
+#endif
+    return false;
 }
 
 static void blackboxWriteMainStateArrayUsingAveragePredictor(int arrOffsetInHistory, int count)
@@ -845,7 +867,7 @@ static void blackboxWriteMainStateArrayUsingAveragePredictor(int arrOffsetInHist
     }
 }
 
-static void writeInterframe(void)
+static bool writeInterframe(void)
 {
     blackboxMainState_t *blackboxCurrent = blackboxHistory[0];
     blackboxMainState_t *blackboxLast = blackboxHistory[1];
@@ -999,7 +1021,7 @@ static void writeInterframe(void)
     }
 #endif
 
-    blackboxEndFrame();
+    if (!blackboxEndFrame()) return false;
 
     //Rotate our history buffers
     blackboxHistory[2] = blackboxHistory[1];
@@ -1007,6 +1029,10 @@ static void writeInterframe(void)
     blackboxHistory[0] = ((blackboxHistory[0] - blackboxHistoryRing + 1) % 3) + blackboxHistoryRing;
 
     blackboxLoggedAnyFrames = true;
+#ifdef USE_ASCENT
+    ascentLastMainIteration = blackboxIteration;
+#endif
+    return true;
 }
 
 /* Write the contents of the global "slowHistory" to the log as an "S" frame. Because this data is logged so
@@ -1028,9 +1054,7 @@ static void writeSlowFrame(void)
     values[1] = slowHistory.rxSignalReceived ? 1 : 0;
     values[2] = slowHistory.rxFlightChannelsValid ? 1 : 0;
     blackboxWriteTag2_3S32(values);
-    blackboxEndFrame();
-
-    blackboxSlowFrameIterationTimer = 0;
+    blackboxSlowFrameIterationTimer = blackboxEndAuxiliaryFrame() ? 0 : blackboxSInterval;
 }
 
 /**
@@ -1109,9 +1133,6 @@ static void blackboxResetIterationTimers(void)
     blackboxIFrameIndex = 0;
     blackboxPFrameIndex = 0;
     blackboxSlowFrameIterationTimer = 0;
-#if defined(USE_ASCENT) && defined(USE_GPS)
-    memset(&ascentGpsTimers, 0, sizeof(ascentGpsTimers));
-#endif
 }
 
 static void blackboxSetLoggingIntervals(void)
@@ -1122,14 +1143,6 @@ static void blackboxSetLoggingIntervals(void)
         blackboxPInterval = 0;
     }
     blackboxSInterval = blackboxIInterval * 256;
-#ifdef USE_ASCENT
-    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && blackboxPInterval) {
-        // Round the 2/5 interval to whole samples so I frames replace P frames.
-        const unsigned divisor = 5 * blackboxPInterval;
-        const unsigned samples = MAX(1U, (2U * blackboxIInterval + divisor / 2) / divisor);
-        blackboxIInterval = samples * blackboxPInterval;
-    }
-#endif
 }
 
 #ifdef USE_ASCENT
@@ -1233,6 +1246,9 @@ void blackboxFinish(void)
     case BLACKBOX_STATE_RUNNING:
     case BLACKBOX_STATE_PAUSED:
         blackboxLogEvent(FLIGHT_LOG_EVENT_LOG_END, NULL);
+#ifdef USE_ASCENT
+        if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) ascentFlushPacket();
+#endif
         FALLTHROUGH;
     default:
         blackboxSetState(BLACKBOX_STATE_SHUTTING_DOWN);
@@ -1290,7 +1306,7 @@ static bool inMotorTestMode(void)
 }
 
 #ifdef USE_GPS
-static void writeGPSHomeFrame(void)
+static bool writeGPSHomeFrame(void)
 {
     blackboxBeginFrame();
     blackboxWrite('H');
@@ -1299,9 +1315,10 @@ static void writeGPSHomeFrame(void)
     blackboxWriteSignedVB(GPS_home_llh.lon);
     blackboxWriteSignedVB(GPS_home_llh.altCm / 10); //log homes altitude, in increments of 0.1m
     blackboxWriteUnsignedVB(gpsDateTimeToEpoch(&gpsSol.dateTime));
-    blackboxEndFrame();
+    if (!blackboxEndAuxiliaryFrame()) return false;
 
     gpsHistory.GPS_home = GPS_home_llh;
+    return true;
 }
 
 static void writeGPSFrame(timeUs_t currentTimeUs)
@@ -1338,7 +1355,7 @@ static void writeGPSFrame(timeUs_t currentTimeUs)
     blackboxWriteSignedVB(gpsSol.velned.velD);
 
     blackboxWriteUnsignedVB(gpsSol.time);
-    blackboxEndFrame();
+    if (!blackboxEndAuxiliaryFrame()) return;
 
     gpsHistory.GPS_numSat = gpsSol.numSat;
     gpsHistory.GPS_coord = gpsSol.llh;
@@ -2027,7 +2044,7 @@ void blackboxLogEvent(FlightLogEvent event, flightLogEventData_t *data)
     default:
         break;
     }
-    blackboxEndFrame();
+    blackboxEndAuxiliaryFrame();
 }
 
 /* If an arming beep has played since it was last logged, write the time of the arming beep to the log as a synchronization point */
@@ -2078,13 +2095,6 @@ STATIC_UNIT_TESTED bool blackboxShouldLogGpsHomeFrame(void)
     uint16_t pFrameIndex = blackboxPFrameIndex;
     uint16_t iFrameIndex = blackboxIFrameIndex;
     int16_t iInterval = blackboxIInterval;
-#ifdef USE_ASCENT
-    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
-        pFrameIndex = ascentGpsTimers.pFrameIndex;
-        iFrameIndex = ascentGpsTimers.iFrameIndex;
-        iInterval = blackboxSInterval / 256;
-    }
-#endif
     if ((
 #ifdef USE_ASCENT
          (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && ascentInitialGpsHome) ||
@@ -2112,18 +2122,6 @@ STATIC_UNIT_TESTED void blackboxAdvanceIterationTimers(void)
     } else if (++blackboxPFrameIndex >= blackboxPInterval) {
         blackboxPFrameIndex = 0;
     }
-#if defined(USE_ASCENT) && defined(USE_GPS)
-    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
-        // Keep GPS timing on the original 32 ms clock.
-        if (++ascentGpsTimers.loopIndex >= blackboxSInterval / 256) {
-            ascentGpsTimers.loopIndex = 0;
-            ascentGpsTimers.iFrameIndex++;
-            ascentGpsTimers.pFrameIndex = 0;
-        } else if (++ascentGpsTimers.pFrameIndex >= blackboxPInterval) {
-            ascentGpsTimers.pFrameIndex = 0;
-        }
-    }
-#endif
 }
 
 // Called once every FC loop in order to log the current state
@@ -2160,14 +2158,23 @@ STATIC_UNIT_TESTED void blackboxLogIteration(timeUs_t currentTimeUs)
             writeSlowFrameIfNeeded();
 
             loadMainState(currentTimeUs);
-            writeInterframe();
+#ifdef USE_ASCENT
+            if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
+                if (ascentNeedsIFrame() || !writeInterframe()) writeIntraframe();
+            } else
+#endif
+            {
+                writeInterframe();
+            }
         }
 #ifdef USE_GPS
         if (featureIsEnabled(FEATURE_GPS) && isFieldEnabled(FIELD_SELECT(GPS))) {
             if (blackboxShouldLogGpsHomeFrame()) {
-                writeGPSHomeFrame();
+                const bool homeWritten = writeGPSHomeFrame();
 #ifdef USE_ASCENT
-                ascentInitialGpsHome = false;
+                if (homeWritten) ascentInitialGpsHome = false;
+#else
+                UNUSED(homeWritten);
 #endif
                 writeGPSFrame(currentTimeUs);
             } else if (gpsSol.numSat != gpsHistory.GPS_numSat
@@ -2365,6 +2372,9 @@ void blackboxUpdate(timeUs_t currentTimeUs)
         // On entry to this state, blackboxIteration, blackboxPFrameIndex and blackboxIFrameIndex are reset to 0
         // Prevent the Pausing of the log on the mode switch if in Motor Test Mode
         if (blackboxModeActivationConditionPresent && !IS_RC_MODE_ACTIVE(BOXBLACKBOX) && !startedLoggingInTestMode) {
+#ifdef USE_ASCENT
+            if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) ascentForceIFrame();
+#endif
             blackboxSetState(BLACKBOX_STATE_PAUSED);
         } else {
             blackboxLogIteration(currentTimeUs);

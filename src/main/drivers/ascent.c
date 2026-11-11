@@ -75,10 +75,16 @@ static uint8_t ringBuf[ASCENT_RING_SIZE];
 static volatile uint16_t ringHead;
 static volatile uint16_t ringTail;
 static uint16_t committedHead;
-static uint8_t frameEnds[ASCENT_RING_SIZE / 8];
-static uint16_t frameStart;
+static uint8_t packetEnds[ASCENT_RING_SIZE / 8];
+static struct {
+    uint8_t data[ASCENT_CHUNK];
+    uint16_t length, mainCount, lastMainStart, lastMainLength;
+} packet;
+static uint8_t encodedFrame[ASCENT_CHUNK], rebaseFrame[ASCENT_CHUNK];
+static uint16_t encodedLength, rebaseLength;
 static bool writingFrame;
 static bool droppingFrame;
+static bool forceIFrame, rebasing, rebaseForceIFrame, packetDue;
 
 typedef enum {
     HEADER_NONE,
@@ -120,9 +126,11 @@ void ascentCancelLog(void)
 {
     header.state = HEADER_NONE;
     header.recording = header.requested = false;
-    ringHead = ringTail = committedHead = frameStart = 0;
+    ringHead = ringTail = committedHead = 0;
     writingFrame = droppingFrame = false;
-    memset(frameEnds, 0, sizeof(frameEnds));
+    forceIFrame = rebasing = packetDue = false;
+    memset(&packet, 0, sizeof(packet));
+    memset(packetEnds, 0, sizeof(packetEnds));
 }
 
 void ascentBeginHeader(void)
@@ -161,9 +169,9 @@ void ascentSetRecording(bool recording)
     header.recording = recording;
 }
 
-static bool isFrameEnd(uint16_t pos)
+static bool isPacketEnd(uint16_t pos)
 {
-    return frameEnds[pos / 8] & (1U << (pos % 8));
+    return packetEnds[pos / 8] & (1U << (pos % 8));
 }
 
 static uint8_t crc8_dvb_s2(uint8_t crc, const uint8_t *data, int len)
@@ -263,6 +271,12 @@ void ascentUpdate(void)
         return;
     }
 
+    if (header.state == HEADER_READY && header.recording && committedHead == ringTail) {
+        packetDue = true;
+        // The encoder seals the editable tail at the next sample boundary.
+        if (packet.length) return;
+    }
+
     int length = ASCENT_POLL_BYTES;
     memset(frameBuf, 0xFF, sizeof(frameBuf));
     transaction.headerEnd = false;
@@ -280,11 +294,11 @@ void ascentUpdate(void)
         debug[2]++;
     } else if (header.state == HEADER_READY && header.recording && committedHead != ringTail) {
         const uint16_t used = (committedHead - ringTail) & ASCENT_RING_MASK;
-        uint16_t take = MIN(used, (uint16_t)ASCENT_CHUNK);
-        while (take && !isFrameEnd((ringTail + take - 1) & ASCENT_RING_MASK)) {
-            take--;
+        uint16_t take = 1;
+        while (take < used && !isPacketEnd((ringTail + take - 1) & ASCENT_RING_MASK)) {
+            take++;
         }
-        if (!take) {
+        if (take > ASCENT_CHUNK || !isPacketEnd((ringTail + take - 1) & ASCENT_RING_MASK)) {
             return;
         }
         uint16_t contiguous = MIN(take, (uint16_t)(ASCENT_RING_SIZE - ringTail));
@@ -308,24 +322,108 @@ void ascentUpdate(void)
     spiSequence(ascentDev, segments);
 }
 
+bool ascentNeedsIFrame(void)
+{
+    return !packet.length || forceIFrame || packetDue;
+}
+
+void ascentForceIFrame(void)
+{
+    forceIFrame = true;
+}
+
+static void publishPacket(unsigned length, unsigned mainCount)
+{
+    if (length > (unsigned)ascentWriteFree()) {
+        debug[3] += mainCount;
+        return;
+    }
+    for (unsigned i = 0; i < length; i++) {
+        packetEnds[ringHead / 8] &= ~(1U << (ringHead % 8));
+        ringBuf[ringHead] = packet.data[i];
+        ringHead = (ringHead + 1) & ASCENT_RING_MASK;
+    }
+    const uint16_t end = (ringHead - 1) & ASCENT_RING_MASK;
+    packetEnds[end / 8] |= 1U << (end % 8);
+    committedHead = ringHead;
+    debug[1] = ringHead;
+}
+
+void ascentFlushPacket(void)
+{
+    if (packet.length) publishPacket(packet.length, packet.mainCount);
+    packet.length = packet.mainCount = 0;
+    packetDue = false;
+}
+
+bool ascentBeginRebase(void)
+{
+    if (droppingFrame || !encodedLength || !packet.lastMainStart || !packet.length
+        || encodedFrame[0] == 'I' || encodedFrame[0] == 'P') {
+        forceIFrame = true;
+        return false;
+    }
+    rebaseForceIFrame = forceIFrame;
+    rebasing = true;
+    return true;
+}
+
 void ascentBeginFrame(void)
 {
-    frameStart = ringHead;
+    if (rebasing) rebaseLength = 0;
+    else encodedLength = 0;
     writingFrame = true;
     droppingFrame = !ascentHeaderReady() || !header.recording;
 }
 
-void ascentEndFrame(void)
+bool ascentEndFrame(void)
 {
-    if (droppingFrame) {
-        ringHead = frameStart;
-    } else if (ringHead != frameStart) {
-        const uint16_t end = (ringHead - 1) & ASCENT_RING_MASK;
-        frameEnds[end / 8] |= 1U << (end % 8);
-        committedHead = ringHead;
-    }
     writingFrame = false;
-    droppingFrame = false;
+    if (rebasing) {
+        rebasing = false;
+        const unsigned tailStart = packet.lastMainStart + packet.lastMainLength;
+        const unsigned tailLength = packet.length - tailStart;
+        if (droppingFrame || rebaseLength + tailLength + encodedLength > ASCENT_CHUNK) {
+            debug[3]++;
+            forceIFrame = true;
+            return false;
+        }
+        // Move the unsent last sample and its auxiliary frames to a new I-led packet.
+        publishPacket(packet.lastMainStart, packet.mainCount - 1);
+        memmove(packet.data + rebaseLength, packet.data + tailStart, tailLength);
+        memcpy(packet.data, rebaseFrame, rebaseLength);
+        memcpy(packet.data + rebaseLength + tailLength, encodedFrame, encodedLength);
+        packet.length = rebaseLength + tailLength + encodedLength;
+        packet.lastMainStart = 0;
+        packet.lastMainLength = rebaseLength;
+        packet.mainCount = 1;
+        forceIFrame = rebaseForceIFrame;
+        return true;
+    }
+    if (droppingFrame || !encodedLength) {
+        forceIFrame = true;
+        return false;
+    }
+    const bool main = encodedFrame[0] == 'I' || encodedFrame[0] == 'P';
+    if (encodedFrame[0] == 'I') {
+        if (ascentNeedsIFrame() || packet.length + encodedLength > ASCENT_CHUNK) ascentFlushPacket();
+        forceIFrame = false;
+    } else if (encodedFrame[0] == 'P' && (ascentNeedsIFrame() || packet.length + encodedLength > ASCENT_CHUNK)) {
+        ascentFlushPacket();
+        return false;
+    }
+    if ((!main && !packet.length) || packet.length + encodedLength > ASCENT_CHUNK) {
+        if (!packet.lastMainStart || !packet.length) debug[3]++;
+        return false;
+    }
+    if (main) {
+        packet.lastMainStart = packet.length;
+        packet.lastMainLength = encodedLength;
+        packet.mainCount++;
+    }
+    memcpy(packet.data + packet.length, encodedFrame, encodedLength);
+    packet.length += encodedLength;
+    return true;
 }
 
 void ascentWrite(const uint8_t *data, int len)
@@ -346,28 +444,15 @@ void ascentWrite(const uint8_t *data, int len)
         return;
     }
     if (!ascentHeaderReady() || !header.recording) return;
-    for (int i = 0; i < len; i++) {
-        if (writingFrame && ((ringHead - frameStart) & ASCENT_RING_MASK) >= ASCENT_CHUNK) {
-            droppingFrame = true;
-            debug[6]++;
-            return;
-        }
-        uint16_t next = (ringHead + 1) & ASCENT_RING_MASK;
-        if (next == ringTail) {
-            droppingFrame = writingFrame;
-            debug[3]++;
-            return;
-        }
-        const uint8_t bit = 1U << (ringHead % 8);
-        frameEnds[ringHead / 8] &= ~bit;
-        ringBuf[ringHead] = data[i];
-        if (!writingFrame) {
-            frameEnds[ringHead / 8] |= bit;
-            committedHead = next;
-        }
-        ringHead = next;
-        debug[1] = ringHead;
+    if (!writingFrame) return;
+    uint16_t *length = rebasing ? &rebaseLength : &encodedLength;
+    if (len < 0 || len > ASCENT_CHUNK - *length) {
+        droppingFrame = true;
+        debug[6]++;
+        return;
     }
+    memcpy((rebasing ? rebaseFrame : encodedFrame) + *length, data, len);
+    *length += len;
 }
 
 int ascentWriteFree(void)
@@ -379,7 +464,7 @@ int ascentWriteFree(void)
 bool ascentFlushed(void)
 {
     return !ascentAvailable || header.state == HEADER_BUILDING
-        || (!writingFrame && ringHead == ringTail && (transaction.state == ASCENT_IDLE || frameBuf[0] == 0xFF));
+        || (!writingFrame && !packet.length && ringHead == ringTail && (transaction.state == ASCENT_IDLE || frameBuf[0] == 0xFF));
 }
 
 bool ascentIsAvailable(void)

@@ -153,6 +153,9 @@ blackbox_encoding_unittest_SRC :=  \
 
 blackbox_unittest_DEFINES := USE_ASCENT
 
+blackbox_ascent_unittest_SRC := $(filter-out $(USER_DIR)/blackbox/blackbox.c,$(blackbox_unittest_SRC)) $(TEST_DIR)/blackbox_ascent_fixture.c $(TEST_DIR)/ascent_driver_fixture.c
+blackbox_ascent_unittest_DEFINES := USE_ASCENT ASCENT_INTEGRATION_TEST
+
 cli_unittest_SRC := \
 		$(USER_DIR)/cli/cli.c \
 		$(USER_DIR)/common/crc.c \
@@ -869,6 +872,9 @@ include $(MAKE_SCRIPT_DIR)/build_verbosity.mk
 
 ## test        : Build and run the non target specific Unit Tests (default goal)
 test: check-pg-ids $(TESTS:%=test_%)
+
+$(OBJECT_DIR)/blackbox_ascent_unittest/ascent_driver_fixture.c.o: $(TEST_DIR)/ascent_driver_fixture.c $(USER_DIR)/drivers/ascent.c $(USER_DIR)/drivers/ascent.h $(TEST_DIR)/ascent_test_stubs.h $(TEST_DIR)/ascent_packet_test.py
+	python3 $(TEST_DIR)/ascent_packet_test.py --build-driver $@
 
 ## test-all : Build and run all Unit Tests
 test-all: $(TESTS_ALL:%=test_%)

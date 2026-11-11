@@ -1,6 +1,39 @@
 # ASCENT：SOC 黑盒子开发记录（agent 交接文档）
 
-更新：2026-11-09。以下历史记录有过期结论，以本节、当前需求和代码为准。
+更新：2026-11-11。以下历史记录有过期结论，以本节、当前需求和代码为准。
+
+## 当前实现：每包I起头，保留原定时I（2026-11-11）
+
+- 本轮目标 CADDXNEXUS。按最新需求恢复原版约32ms定时I、原采样点和低速回退；
+  包首P改编码为I，包内原定时I保留，不重置定时周期，不固定每包P数。
+- 编码帧先进入247字节暂存区。封包时整包提交环形缓冲，驱动只按已确定包界发送。
+  P装不下则当前采样重编码为I；新I重置两级预测历史，失败编码不推进历史。
+- 保留包尾最后一个采样点，状态帧溢出时把这个尚未发送的采样改成I、连同尾部状态
+  移入下一包，不重复采样。结束事件也走此路径。仍装不下则整帧丢弃，下次主帧强制I。
+  环形缓冲满丢整包，下一包仍自带I；CRC、8bit、256字节事务、3ms间隔和头协议不变。
+- 主机回归：blackbox 12项、encoding 4项、OSD 25项通过；驱动/ESP共25项通过ASan/UBSan。
+  实际C编码器+驱动生成120组日志（125..4000us循环、五档采样率、三种字段/变化配置），
+  标准Explorer解码7869包、32359个主帧；655包包含多个I，覆盖I/P/S/G/H/E和结束事件。
+  每包独立解码、逐一丢单包/连续3包后，剩余I/P全部字段与完整流一致；采样点、时间、
+  原定时I、包界、最大247字节通过。高速满缓冲场景确有丢包，不承诺无损。
+- 复测：`python3 src/test/unit/ascent_packet_test.py --output /tmp/ascent-packets`。
+  标准解码使用 `src/test/unit/ascent_packet_decode.mjs`，传入输出目录及打包后的原版
+  Explorer `flightlog_parser.js`。本轮Explorer提交 `e179902df4e38f24d4b61f114bf856a196c995be`。
+  证据 `/tmp/ascent-packet-{build,decode}.log`、`/tmp/ascent-driver-tests.log`、
+  `/tmp/ascent-nexus-{build,final-tests}.log`；临时文件可能被系统清理。
+- CADDXNEXUS固件时间 Nov 11 2026 12:07:29，SHA256：
+  `5fea87ee2817c686157f71a56660cfa5f7756b12560973356847efe6536a2975`。
+  RAM 102816/126976，CCM 2520/4096，FLASH1 441729/507904字节。
+- 仅USB实板：`/dev/cu.usbmodem2074319F59461`，已DFU烧录并回读新版本。
+  dfu-util写入完成，leave阶段返回get_status错误，但设备已正常启动。
+  原配置 blackbox_device=NONE、SPI2引脚NONE。临时启用PB13/PB14/PB15、ASCENT、ALWAYS，
+  全程未解锁；无接收端时保持WAIT_HEADER=16，debug[0]=7，重传计数持续增加，
+  30秒USB查询无超时，未出现DMA故障。不代表SPI接收、DATA实机或VRX落盘已验证。
+  原始完整配置及512KB Flash备份：`/tmp/nexus-before-packet-20261111.{txt,bin}`；
+  USB证据 `/tmp/nexus-packet-usb-20261111.{log,json}`。测试后恢复原配置。
+- 交付固件位于 `packs/AIO/betaflight_2026.6.2_STM32G474_CADDXNEXUS_bbt.hex`；
+  两侧相关源码及测试位于 `packs/CADDXNEXUS-source.tar.gz`，说明见 `packs/AIO/CADDXNEXUS-bbt.txt`。
+  G473/F405本轮未编译、未烧录；用户删除的分析脚本不恢复。
 
 ## CADDXNEXUS 上锁后无MSP回复（2026-11-09）
 
@@ -28,7 +61,7 @@
   证据 `/tmp/nexus-uart4-fixed-20261109.jsonl`；最终配置
   `/tmp/nexus-final-config-20261109.txt`。用户手动控制解锁，全程脚本仅查询状态。
 
-## 当前实现：ASCENT I帧频率约2.5倍（2026-11-04）
+## 历史实现：ASCENT I帧频率约2.5倍（2026-11-04）
 
 - 需求见 `ASCENT_SPI-MSP通信.md` 的“I帧频率”。仅 ASCENT 改 I 周期：
   原循环数乘2/5，取最近的完整采样点，至少一个采样点；P换成I、不额外插帧。

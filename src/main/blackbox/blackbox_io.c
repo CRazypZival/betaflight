@@ -122,13 +122,14 @@ void blackboxBeginFrame(void)
 #endif
 }
 
-void blackboxEndFrame(void)
+bool blackboxEndFrame(void)
 {
 #ifdef USE_ASCENT
     if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
-        ascentEndFrame();
+        return ascentEndFrame();
     }
 #endif
+    return true;
 }
 
 void blackboxWrite(uint8_t value)

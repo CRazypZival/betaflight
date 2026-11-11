@@ -9,7 +9,7 @@ static unsigned frames;
 static uint8_t stream[16384];
 static uint32_t writePtr;
 static uint8_t lastSeq;
-static uint16_t packetEnds[512];
+static uint16_t receivedPacketEnds[512];
 static busSegment_t *pendingSegments;
 static bool dmaEnabled = true;
 static uint32_t sharedBusyUntil;
@@ -75,10 +75,11 @@ static void completeDMA(void)
         return;
     }
     assert(cmd == ASCENT_MSP_DATA && header.state == HEADER_READY && header.recording);
+    assert(len && tx[8] == 'I');
     memcpy(stream + writePtr, tx + 8, len);
     writePtr += len;
-    assert(frames < sizeof(packetEnds) / sizeof(packetEnds[0]));
-    packetEnds[frames] = writePtr;
+    assert(frames < sizeof(receivedPacketEnds) / sizeof(receivedPacketEnds[0]));
+    receivedPacketEnds[frames] = writePtr;
     frames++;
 }
 
@@ -104,9 +105,9 @@ static void reset(void)
     memset(receivedHeader, 0, sizeof(receivedHeader));
     memset(stream, 0, sizeof(stream));
     ringHead = ringTail = 0;
-    committedHead = frameStart = 0;
+    committedHead = 0;
     writingFrame = droppingFrame = false;
-    memset(frameEnds, 0, sizeof(frameEnds));
+    memset(packetEnds, 0, sizeof(packetEnds));
     memset(debug, 0, sizeof(debug));
     transaction.sequence = 0;
     ascentAvailable = false;
@@ -139,154 +140,143 @@ static void deliverReply(void)
     assert(!replyLength);
 }
 
+static bool putFrame(uint8_t kind, unsigned length)
+{
+    uint8_t data[ASCENT_CHUNK + 1];
+    memset(data, 0x21, sizeof(data));
+    data[0] = kind;
+    ascentBeginFrame();
+    ascentWrite(data, length);
+    return ascentEndFrame();
+}
+
+static void holdPacket(void)
+{
+    transaction.nextFrameUs = clockUs + 1000000;
+}
+
 int main(void)
 {
-    uint8_t data[600];
+    uint8_t data[600], big[5000], savedFrame[sizeof(frameBuf)];
     for (unsigned i = 0; i < sizeof(data); i++) data[i] = i * 7;
-
-    puts("PASS init enables device");
-
-    reset();
-    ascentWrite(data, sizeof(data));
-    assert(!ascentFlushed());
-    drain(2000);
-    assert(ascentFlushed() && frames == 3 && writePtr == sizeof(data));
-    assert(memcmp(stream, data, sizeof(data)) == 0);
-    puts("PASS streamed bytes arrive in order across chunked DATA frames");
-
-    reset();
-    ascentWrite(data, ASCENT_CHUNK);
-    drain(100);
-    assert(frames == 1);
-    puts("PASS frame pacing honours gap");
-
-    reset();
-    uint8_t big[5000];
     memset(big, 0x5A, sizeof(big));
-    ascentWrite(big, sizeof(big));
-    assert(ascentWriteFree() == 0);
-    drain(60000);
-    assert(writePtr == ASCENT_RING_SIZE - 1);
-    assert(memcmp(stream, big, writePtr) == 0);
-    puts("PASS ring overflow drops newest bytes and preserves enqueued prefix");
 
-    reset();
-    ascentWrite(data, 256);
-    tick();
-    assert(transaction.state == ASCENT_SENDING);
-    dmaUntil = clockUs + 1000000000;
-    ascentWrite(data, 10);
-    for (int i = 0; i < 50; i++) tick();
-    assert(writePtr == 0);
-    dmaUntil = clockUs - 1;
-    for (int i = 0; i < 100 && writePtr != 266; i++) tick();
-    assert(writePtr == 266);
-    puts("PASS delayed DMA completion keeps buffers alive and does not block");
-
-    reset();
-    sharedBusyUntil = clockUs + 10000;
-    ascentWrite(data, 256);
-    for (int i = 0; i < 5; i++) tick();
-    assert(!pendingSegments && ringTail == 0);
+    reset(); holdPacket();
+    assert(putFrame('I', 80));
+    assert(putFrame('P', 50));
+    assert(putFrame('I', 80));
+    assert(putFrame('P', 37));
+    assert(!putFrame('P', 1));
+    assert(putFrame('I', 80));
+    ascentFlushPacket();
+    transaction.nextFrameUs = clockUs;
     drain(100);
-    assert(writePtr == 256 && memcmp(stream, data, 256) == 0);
-    puts("PASS shared SPI bus remains untouched while busy");
+    assert(frames == 2 && receivedPacketEnds[0] == 247 && writePtr == 327);
+    assert(stream[0] == 'I' && stream[130] == 'I' && stream[247] == 'I');
+    puts("PASS whole frames, exact limit, periodic I inside packet, P overflow retries as I");
+
+    reset(); holdPacket();
+    ascentBeginFrame();
+    ascentWrite((const uint8_t *)"I", 1);
+    drain(10);
+    assert(!frames && !ascentFlushed());
+    ascentWrite(data, 99);
+    assert(ascentEndFrame());
+    transaction.nextFrameUs = clockUs;
+    drain(10);
+    assert(!frames);
+    ascentFlushPacket(); drain(30);
+    assert(frames == 1 && writePtr == 100);
+    puts("PASS incomplete frame and editable packet tail cannot reach DMA");
+
+    reset(); holdPacket();
+    assert(putFrame('I', 100));
+    assert(putFrame('P', 100));
+    assert(putFrame('S', 10));
+    assert(!putFrame('E', 40));
+    assert(ascentBeginRebase());
+    assert(putFrame('I', 110));
+    assert(packet.length == 160 && packet.mainCount == 1);
+    assert(packet.data[0] == 'I' && packet.data[110] == 'S' && packet.data[120] == 'E');
+    assert(putFrame('P', 30));
+    ascentFlushPacket(); transaction.nextFrameUs = clockUs; drain(100);
+    assert(frames == 2 && receivedPacketEnds[0] == 100 && writePtr == 290);
+    puts("PASS auxiliary overflow rebases the unsent last sample and retains its trailing frames");
+
+    reset(); holdPacket();
+    assert(putFrame('I', 100));
+    assert(putFrame('P', 100));
+    assert(!putFrame('G', 100));
+    assert(ascentBeginRebase());
+    assert(!putFrame('I', 200));
+    assert(packet.length == 200 && ascentNeedsIFrame());
+    assert(!putFrame('P', 10));
+    assert(putFrame('I', 70));
+    ascentFlushPacket(); transaction.nextFrameUs = clockUs; drain(100);
+    assert(frames == 2 && receivedPacketEnds[0] == 200 && writePtr == 270);
+    puts("PASS impossible auxiliary rebase leaves the original packet intact and forces I recovery");
+
+    reset(); holdPacket();
+    assert(!putFrame('S', 10));
+    assert(!putFrame('P', 10));
+    assert(!putFrame('I', ASCENT_CHUNK + 1));
+    assert(!putFrame('P', 10));
+    assert(putFrame('I', ASCENT_CHUNK));
+    ascentFlushPacket(); transaction.nextFrameUs = clockUs; drain(100);
+    assert(frames == 1 && writePtr == ASCENT_CHUNK && debug[6] == 1);
+    puts("PASS no auxiliary-only packets, no oversized prefix, no dependent P after a drop");
+
+    reset(); holdPacket();
+    for (unsigned i = 0; i < 17; i++) {
+        assert(putFrame('I', 247));
+        ascentFlushPacket();
+    }
+    assert(debug[3] == 1 && ringHead == 3952 && committedHead == 3952);
+    transaction.nextFrameUs = clockUs; drain(200);
+    assert(frames == 16 && writePtr == 3952);
+    holdPacket(); assert(putFrame('I', 200)); ascentFlushPacket();
+    transaction.nextFrameUs = clockUs; drain(100);
+    assert(frames == 17 && writePtr == 4152);
+    puts("PASS full ring drops complete packets; wrapped packet remains intact");
+
+    reset(); holdPacket(); assert(putFrame('I', 100)); ascentFlushPacket();
+    transaction.nextFrameUs = clockUs; tick();
+    assert(transaction.state == ASCENT_SENDING);
+    dmaUntil = clockUs + 50000;
+    assert(putFrame('I', 100)); ascentFlushPacket();
+    drain(20); assert(writePtr == 0);
+    drain(100); assert(writePtr == 200 && ascentFlushed());
+    puts("PASS delayed asynchronous DMA retains buffers and ordered packet boundaries");
+
+    reset(); assert(putFrame('I', 100)); ascentFlushPacket();
+    sharedBusyUntil = clockUs + 10000;
+    drain(5); assert(!pendingSegments && ringTail == 0);
+    drain(100); assert(writePtr == 100);
+    puts("PASS shared SPI bus is respected");
 
     reset(); dmaEnabled = false;
-    ascentWrite(data, 256); tick();
-    assert(!ascentIsAvailable() && !pendingSegments && frames == 0);
-    assert(ascentFlushed() && ascentWriteFree() == 0);
-    puts("PASS missing DMA stops logging without a blocking fallback");
+    assert(putFrame('I', 100)); ascentFlushPacket(); tick();
+    assert(!ascentIsAvailable() && !pendingSegments && ascentFlushed() && !ascentWriteFree());
+    puts("PASS missing DMA disables logging without blocking");
 
-    reset();
-    ascentWrite(data, 256); tick();
+    reset(); assert(putFrame('I', 100)); ascentFlushPacket(); tick();
     busSegment_t *inFlight = pendingSegments;
-    uint8_t savedFrame[sizeof(frameBuf)];
     memcpy(savedFrame, frameBuf, sizeof(savedFrame));
     dmaUntil = clockUs + 1000000000;
-    for (int i = 0; i < 110; i++) tick();
+    drain(110);
     assert(!ascentIsAvailable() && ascentFlushed());
-    ascentWrite(data, 256); tick();
-    assert(pendingSegments == inFlight && memcmp(frameBuf, savedFrame, sizeof(savedFrame)) == 0);
+    putFrame('I', 100); tick();
+    assert(pendingSegments == inFlight && !memcmp(frameBuf, savedFrame, sizeof(savedFrame)));
     dmaUntil = clockUs - 1; tick();
-    assert(frames == 1 && !ascentIsAvailable());
-    puts("PASS DMA timeout disables logging and preserves buffers for a late ISR");
-
-    reset();
-    for (int i = 0; i < 10; i++) {
-        ascentWrite(data, 100);
-        assert((int)ascentWriteFree() == ASCENT_RING_SIZE - 1 - 100 * (i + 1));
-    }
-    puts("PASS write free space accounting");
-
-    reset();
-    ascentBeginFrame();
-    ascentWrite(data, 100);
-    drain(10);
-    assert(frames == 0 && !ascentFlushed());
-    ascentWrite(data + 100, 100);
-    ascentEndFrame();
-    drain(100);
-    assert(frames == 1 && writePtr == 200 && memcmp(stream, data, 200) == 0);
-    puts("PASS incomplete frame cannot be transmitted");
-
-    reset();
-    const uint16_t sizes[] = { 50, 100, 97, 1, 246, 150, 150, 50 };
-    uint8_t expected[2048];
-    uint16_t ends[sizeof(sizes) / sizeof(sizes[0])];
-    unsigned total = 0;
-    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
-        ascentBeginFrame();
-        ascentWrite(data, sizes[i]);
-        ascentEndFrame();
-        memcpy(expected + total, data, sizes[i]);
-        total += sizes[i];
-        ends[i] = total;
-    }
-    drain(200);
-    assert(writePtr == total && memcmp(stream, expected, total) == 0);
-    assert(frames == 4 && packetEnds[0] == 247 && packetEnds[1] == 494);
-    for (unsigned i = 0; i < frames; i++) {
-        bool found = false;
-        for (unsigned j = 0; j < sizeof(ends) / sizeof(ends[0]); j++) {
-            found |= packetEnds[i] == ends[j];
-        }
-        assert(found);
-    }
-    puts("PASS packets contain only complete frames and coalesce multiple frames");
-
-    reset();
-    ascentBeginFrame(); ascentWrite(data, ASCENT_CHUNK); ascentEndFrame();
-    ascentBeginFrame(); ascentWrite(data, ASCENT_CHUNK + 1); ascentEndFrame();
-    ascentBeginFrame(); ascentWrite(data, 10); ascentEndFrame();
-    drain(100);
-    assert(debug[6] == 1 && debug[3] == 0 && frames == 2);
-    assert(writePtr == ASCENT_CHUNK + 10 && packetEnds[0] == ASCENT_CHUNK);
-    assert(memcmp(stream, data, ASCENT_CHUNK) == 0);
-    assert(memcmp(stream + ASCENT_CHUNK, data, 10) == 0);
-    puts("PASS exact maximum frame accepted, oversized frame dropped whole, next frame intact");
-
-    reset();
-    for (unsigned i = 0; i < 16; i++) {
-        ascentBeginFrame(); ascentWrite(data, ASCENT_CHUNK); ascentEndFrame();
-    }
-    ascentBeginFrame(); ascentWrite(data, 200); ascentEndFrame();
-    assert(debug[3] == 1 && ringHead == 3952 && committedHead == 3952);
-    drain(200);
-    assert(writePtr == 3952 && frames == 16);
-    ascentBeginFrame(); ascentWrite(data, 200); ascentEndFrame();
-    drain(100);
-    assert(frames == 17 && writePtr == 4152 && packetEnds[16] == 4152);
-    assert(memcmp(stream + 3952, data, 200) == 0);
-    puts("PASS ring full rolls back whole frame; frame across ring wrap remains one packet");
+    assert(frames == 1);
+    puts("PASS DMA timeout preserves storage for late interrupt");
 
     reset();
     for (unsigned i = 0; i < 260; i++) {
-        ascentBeginFrame(); ascentWrite(data, 2); ascentEndFrame();
-        drain(10);
+        assert(putFrame('I', 2)); ascentFlushPacket(); drain(10);
     }
     assert(frames == 260 && lastSeq == 4 && writePtr == 520);
-    puts("PASS sequence wrap preserves frame delivery");
+    puts("PASS sequence rollover and packet delivery");
 
     reset(); ascentCancelLog();
     replyLength = buildFrame(reply, 9, ASCENT_MSP_HEADER_REQ, (const uint8_t[4]){0}, 4);
@@ -348,7 +338,7 @@ int main(void)
     waitHeader(); queueAck(header.session, header.crc, 0); deliverReply();
     queueAck(header.session, header.crc, 1); deliverReply();
     assert(ascentHeaderReady() && debug[7] == 2);
-    ascentBeginFrame(); ascentWrite(data, 20); ascentEndFrame(); drain(50);
+    assert(putFrame('I', 20)); ascentFlushPacket(); drain(50);
     assert(frames == 1 && writePtr == 20);
     puts("PASS segmented header retry, immediate failure, duplicate failure, ACK loss timeout and DATA release");
 

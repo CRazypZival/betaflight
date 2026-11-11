@@ -355,21 +355,20 @@ TEST_F(BlackboxAscentTest, ReplacesSamplesWithoutAddingFrames)
             const unsigned originalInterval = 32000 / looptime;
             ASSERT_NE(0, blackboxPInterval);
             EXPECT_EQ(sampleInterval, blackboxPInterval);
-            EXPECT_EQ(0U, blackboxIInterval % sampleInterval);
+            EXPECT_EQ(originalInterval, blackboxIInterval);
             EXPECT_EQ(originalInterval * 256, blackboxSInterval);
-            EXPECT_LE(abs(blackboxIInterval - originalInterval * 0.4), sampleInterval * 0.5);
             unsigned mainFrames = 0, iFrames = 0;
             const unsigned loops = blackboxIInterval * 100;
             for (unsigned loop = 0; loop < loops; loop++) {
                 const bool iFrame = blackboxShouldLogIFrame();
                 const bool mainFrame = iFrame || blackboxShouldLogPFrame();
-                EXPECT_EQ(loop % sampleInterval == 0, mainFrame);
+                EXPECT_EQ((loop % originalInterval) % sampleInterval == 0, mainFrame);
                 EXPECT_EQ(loop % blackboxIInterval == 0, iFrame);
                 mainFrames += mainFrame;
                 iFrames += iFrame;
                 blackboxAdvanceIterationTimers();
             }
-            EXPECT_EQ(loops / sampleInterval, mainFrames);
+            EXPECT_EQ(100U * ((originalInterval + sampleInterval - 1) / sampleInterval), mainFrames);
             EXPECT_EQ(100U, iFrames);
         }
     }
@@ -467,8 +466,13 @@ void serialWrite(serialPort_t *, uint8_t) {}
 uint32_t serialTxBytesFree(const serialPort_t *) {return 0;}
 bool isSerialTransmitBufferEmpty(const serialPort_t *) {return false;}
 bool featureIsEnabled(uint32_t) {return false;}
+#ifndef ASCENT_INTEGRATION_TEST
 void ascentBeginFrame(void) {}
-void ascentEndFrame(void) {}
+bool ascentEndFrame(void) { return true; }
+bool ascentNeedsIFrame(void) { return false; }
+bool ascentBeginRebase(void) { return false; }
+void ascentFlushPacket(void) {}
+void ascentForceIFrame(void) {}
 void ascentWriteByte(uint8_t) {}
 void ascentBeginHeader(void) {}
 void ascentEndHeader(void) {}
@@ -477,7 +481,11 @@ bool ascentTakeHeaderRequest(void) { return false; }
 bool ascentHeaderReady(void) { return true; }
 bool ascentIsAvailable(void) { return true; }
 void ascentSetRecording(bool) {}
+void ascentWrite(const uint8_t *, int) {}
+int ascentWriteFree(void) { return 4095; }
+bool ascentFlushed(void) { return true; }
 timeUs_t micros(void) { return 0; }
+#endif
 void mspSerialReleasePortIfAllocated(serialPort_t *) {}
 const serialPortConfig_t *findSerialPortConfig(serialPortFunction_e ) {return NULL;}
 serialPort_t *findSharedSerialPort(uint16_t , serialPortFunction_e ) {return NULL;}
