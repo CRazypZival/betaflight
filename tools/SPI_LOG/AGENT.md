@@ -1,8 +1,164 @@
 # ASCENT：SOC 黑盒子开发记录（agent 交接文档）
 
-更新：2026-11-11。以下历史记录有过期结论，以本节、当前需求和代码为准。
+更新：2026-11-12。以下历史记录有过期结论，以本节、当前需求和代码为准。
 
-## 当前实现：每包I起头，保留原定时I（2026-11-11）
+## 当前实现：ACK 超时与逐字节编码路径（2026-11-12 晚）
+
+本轮按用户决定：默认包间隔 1000→**100us**（运行时可调），SPI 时钟保持 BF 规则不动
+（`ASCENT_SPI_SPEED_HZ` 仍为 8000000）。
+
+1. **ACK 超时 200ms → 100ms**。实测头 ACK 往返约 2ms（1ms 间隔 + 一次 DMA 事务），
+   100ms 仍有 50 倍余量。此前的 349ms 级 `gap_max` 就是多次 200ms 超时叠加的结果
+   （实机 `ack_fail=14`、`retry=14`，最坏 14×200ms≈2.8s 纯等待）。
+2. **逐字节编码快速路径**。`blackboxWrite()` 每字节一次，1kHz 记录下约 3 万次/秒。
+   新增 `ascentWriteByte()`（由 `ascent.h` 的 inline 改为外部函数），并在
+   `ascentBeginFrame()` 预计算 `frameWritePtr/frameWriteEnd`，字节写入变为
+   "判空 + 边界比较 + 存字节 + 长度++"，不再每字节重复设备就绪/帧打开/丢弃三连判断。
+   `ascentEndFrame()`、`ascentCancelLog()` 与超长帧分支都会清空这两个指针。
+   批量 `ascentWrite()` 也走同一缓存，超出边界时回退到检查路径保留原有超长帧语义。
+3. SPI 分频未改。G4 的 `spiCalculateDivider()` 以 `SystemCoreClock/2`=84MHz 为基准，
+   而 SPI 实际由 168MHz PCLK 驱动，故请求 8MHz 实得 **5.25MHz**（168/32）。
+   实测 `dmaMax` 64us（20B 轮询）/ 400us（256B 包）互相印证。VTX 暂不支持更高速率，
+   故保持现状。若将来放开：请求 10500000 会得到真正的 10.5MHz（divisor 16）。
+
+### 实测数据（42688P 板，SWD 直读）
+
+- 采样率换算（同字段集，I≈58.6B、P≈32.3B、平均 37.6B/帧）：
+  1/16≈18.8kB/s，1/8≈37.6kB/s（实测 37.3，零丢包），1/4≈75kB/s（实测送达 68–70，丢 11%），
+  1/2≈150kB/s，1/1≈301kB/s。**当前链路天花板约 68–70kB/s，等效最高约 1.7–1.8kHz。**
+- bbl 解码：G0004（1/8）36.1s/35764 主帧/991Hz/37.3kB/s；G0003 984Hz/38.1kB/s；
+  G0002（1/4，饱和）1410Hz/51.9kB/s。1/4 时环形缓冲打满 4095/4096、丢 3323 主帧。
+- ASCENT 任务本身不是瓶颈：SWD 读到周期 126us、`maxExecutionTime` 36us、
+  `lateCount` 11159/4211172（0.26%）。
+- 仍待查：`log_overruns`（8kHz 下编码最坏 217us > PID 125us 预算）会推高 `late`，
+  进而触发 OSD 的 `ARMING_DISABLED_LOAD`。
+
+### 验证
+
+- 固件 Nov 12 2026 构建，HEX SHA256 `895877464b7d2407bd68dc7eddfae8331b0974470ed1fc5cf870397fccfebd42`。
+- `make test` 68 个套件全 PASS，0 失败。
+- 驱动独立测试 18 项全 PASS（含改后的 ACK 100ms 断言）。
+- 120 组编码器/驱动 packet 回归产物已生成（`/tmp/ascent-packets-opt2`，120 个非空 .packets）。
+  标准 Explorer 解码本轮未跑：本地无打包版 `flightlog_parser.js`，需另行提供后复测。
+- **本轮未实机烧录验证**（用户设备已断开），ACK/编码两项待 42688P 板接回 SWD 后复测
+  `gap_max`、`retry`、`log_max`、`log_overruns`。
+
+## 包间隔实测与实飞前整理（2026-11-13）
+
+默认包间隔 1000→**100us**。间隔做成运行时可调（`static uint16_t frameGapUs` +
+`ascentSetFrameGap()`/`ascentGetFrameGap()`），CLI `ascent gap <us>` 可现场改，
+`ascent reset` 清计数。钳位下限 50us。默认值同时是编译期默认（ASCENT_FRAME_GAP_US）。
+
+### 间隔扫描结果（重要：必须看非饱和态）
+
+1/8（1kHz，不丢包）下扫描，3 轮重复，方差极小：
+
+| 包间隔 | 实发包率 | 送达 | 字节/包 | 丢包 |
+|---|---|---|---|---|
+| 50us | 903–935 pkt/s | 52.0–52.6 kB/s | 56–58 B | 0 |
+| 80us | 901 pkt/s | 53.1 kB/s | 59 B | 0 |
+| 120us | 728 pkt/s | 49.7 kB/s | 68 B | 0 |
+| 300us | 563 pkt/s | 45.7 kB/s | 81 B | 0 |
+| 1000us | 462–465 pkt/s | 42.0 kB/s | 91 B | 0 |
+
+**拐点在 80–120us**：50 与 80 几乎相同，说明此时限制已不是间隔而是每包固定
+DMA(400us)。收益是包率翻倍(462→903)但字节率只 +24%(42.0→52.1kB/s)，因为包变小、
+包头开销占比上升。等效采样率约 1.1→1.4kHz。
+
+**1/4（饱和）下扫间隔完全无效**：50us 到 2500us 都是 240pkt/s / 56.6kB/s / 丢16-17%。
+环形缓冲始终满，瓶颈不在发送节拍。
+
+### 测量陷阱（务必记住）
+
+- CLI 模式（`cliMode`）会让 `blackboxUpdate` 整个跳过，期间不记录，计数全 0。
+- `ascent gap` 后执行 `exit` 会触发重启，RAM 里的 `frameGapUs` 复位回默认值。
+  必须用 SWD `mwh` 直接写 RAM（符号 `frameGapUs`）并读回确认，不要停在 CLI。
+- `mdw` 多行输出要按地址逐行解析，只匹配首行会漏字导致误判 read-fail。
+
+### 实飞前整理
+
+- `blackbox_io.c` 删除了 `blackboxWrite` ASCENT 分支里的 `debug[1]++`。它会冲掉
+  `DEBUG_SCHEDULER_DETERMINISM` 槽 1（任务号），此前读到的 3227 等假任务号即源于此。
+- `tasks.c` 移除了误加的 `blackbox/blackbox.h`（回退编码任务改动后的残留）。
+- `ascent_test.c` 中硬编码的 1000us 断言改为读取 `ascentGetFrameGap()`，改默认值不再
+  导致测试失效。
+- 任务 ID 审计：`TASK_ASCENT` 插入使 `TASK_MAIN` 之后所有枚举后移 1，但全部由编译器
+  解析；唯一持久化为数字的是 `scheduler_debug_task`（默认 0 = TASK_SYSTEM，不受影响）。
+
+### 验证
+
+- 固件编译零警告，FLASH1 444047/507904，RAM 103104/126976。
+- `make test` 68 套件全 PASS。
+- 驱动独立测试 18 项 PASS（含改用 `ascentGetFrameGap()` 的间隔断言）。
+- 120 组 packet 回归 + 标准 Explorer 解码：11628 包、38645 采样、685 包含多 I，
+  丢包后 I/P 字段全部一致。
+
+## 前版：实机（CADDXNEXUS + VTX/VRX）吞吐定位（2026-11-12）
+
+- 环境升级为实机：VTX/VRX固件已支持ASCENT黑盒子，不再是F405Wing+ESP32参考端。
+  SWD(CMSIS-DAP HID后端) + USB VCP 已接入，完成烧录与实机测试。
+- **板上配置踩坑**：保存的 resource 里 `SPI_SCK/SDI/SDO 2 = NONE`，覆盖了 config.h 的
+  PB13/PB14/PB15，`spiPinConfigure` 不给 SPI2 绑引脚，`spiSetBusInstance()` 失败，
+  `debug[0]=3`，驱动整个从未启动。用 `resource SPI_SCK 2 B13` 等三条命令修复。
+  这是“SPI发不出数据”的第一层原因，与吞吐无关。
+- **35kB/s 不是SPI上限，是1/4采样率下编码器产出**。SPI侧证据：`idleStarved` 与
+  数据包数近似相等（说明发送任务每次去取包，环形缓冲都是空的），`drop=0`、`dma_timeout=0`、
+  完成时间 `dmaMax` 约0.4ms、`gapMax` 常在1~2.6ms，总线明显空闲。
+  实测 1/4 采样率稳定 35.7kB/s / 406包每秒，改 1/1 采样率后到 110kB/s / 522包每秒，
+  此时 `idleStarved` 仍约等于包数，说明再往上就受编码器限制。
+- 本轮驱动/调度改动两项（均已实机验证）：
+  1. CRC8 DVB-S2 改查表（256项，poly 0xD5）。每包组帧和校验各算一次CRC，逐位循环是
+     组包最坏耗时的主因。结果：`update_max` 227us→85~120us，`log_max` 同步下降。
+     表与原逐位算法在2万组随机数据上逐一比对一致，协议不变。
+  2. 发送状态机从 `TASK_MAIN`（1kHz）移到独立 `TASK_ASCENT`（gyro周期，即3200Hz，
+     优先级MEDIUM）。原任务周期1.25ms，而“DMA(~0.3ms)+完成后1ms间隔”约1.26ms，
+     每个包都要再多等一个tick，实测只有约285包每秒。移出后1/1采样率下提升到约522包每秒。
+  3. 顺带：`TASK_MAIN` 不再承担ASCENT，SD/flash 清理与组包耗时解耦。
+- OSD 上的 `CPU OVERLOAD` 来自 `getCpuPercentageLate() > cpu_late_limit_permille`
+  （默认10‰），命中即置 `ARMING_DISABLED_LOAD`，后果是**无法解锁**，不只是提示。
+  1/4采样率实测 `lateTaskPercentage` 为 0~3‰，已低于阈值；1/1 采样率长跑时约 5~9‰，
+  逼近上限。用户默认的 1/4 配置留有余量。若后续提高采样率，需重测该项。
+- 实机验证数据（CADDXNEXUS，SWD统计直读 `stats.lto_priv.0`，避免16位回绕）：
+  1/4：35.4~35.7kB/s、406包/s、丢包0、DMA超时0、队形错误0、`late` 0~3‰；
+  1/1：108~110kB/s、459~522包/s、丢包0，但 `latePermille` 可达 11‰。
+  HEADER：`ack_ok=1`、`ack_fail=9~10`、`retries=10` 后稳定，头最终被VRX确认，
+  之后不再重传。头阶段的重试属预期，不是故障。
+- 编译：Nov 12 2026，RAM 103072/126976，FLASH1 443323/507904。
+  单测 `make test` 全绿（68个套件PASS，0失败）。
+- 板上当前配置（飞行测试前）：`blackbox_device=ASCENT`、`blackbox_mode=NORMAL`、
+  `blackbox_sample_rate=1/4`、`debug_mode=NONE`，SPI2 引脚已恢复。
+  出厂配置备份 `/tmp/nexus-test/config-before.txt`。
+
+## 前版实现：1ms间隔与两端计数（2026-11-11 下午）
+
+- 用户已关闭部分日志字段，本轮不改板上配置、不烧录。目标仍为CADDXNEXUS。
+- 包间隔3000→1000us；SPI段完成回调在CS释放后记录时间。发送任务从该时间算间隔和
+  HEADER结束后的200ms ACK等待，到期可在处理完成的同一次调度发送下一包。
+  不再把“下一次任务发现DMA完成”的延迟叠加进间隔；保留异步DMA和100ms故障保护。
+- CLI新增 `ascent`，32位累计计数自启动保留：DATA/HEADER完成发送包数及日志字节、
+  排队包数/字节、缓冲高水位、满环丢包/主帧、单独丢弃状态帧、超长编码尝试、
+  头重传/有效ACK/接收校验错误/DMA超时/包界异常。数据发送数在DMA完成后处理时更新。
+  gap_min/max包括空闲；update_gap_max包括调度延迟；log_overruns仅统计blackboxLogIteration
+  耗时超过targetPidLooptime，不等于整个PID任务超时。CLI进入后影响调度，不作为实时带宽测试。
+- 驱动只扫描最多247字节寻找包界；损坏时debug[0]=11停用，避免重复全环扫描。
+  完成中断已发生但任务延后、或总线被别的设备占用，不误报本事务DMA超时。
+  真实DMA超时计一次，保留缓冲供迟到中断使用。时间戳32位回绕回归通过。
+- ESP参考端：接收DATA/HEADER和成功写入DATA分别统计；新增CRC/长度/截断、序号缺口/
+  重复、拒收、满存储、写入/长度保存失败、ACK生成、处理/写入最大耗时及超过1ms次数。
+  先排队接收缓冲，再每秒串口打印RX。等待事务1秒超时只记数，继续等原事务，不重复排队。
+  仍是同步flash参考实现，每16次保存长度可能阻塞；本轮未改存储架构，不代表真实VTX/VRX实现。
+  seq缺口为模256推算，包含HEADER；不能精确推断重启、乱序或长串丢包。
+- 验证：传输两侧33项ASan/UBSan通过；blackbox12、encoding4、OSD25通过。
+  实际编码器/驱动120组标准Explorer回归：11628包、38645主帧、685包有多个I；
+  所有字段与输入一致，逐包独立/单包丢失/连续3包丢失后剩余I/P字段一致。
+  模拟DMA时序只用于回归，不当作实板吞吐。证据 `/tmp/ascent-1ms-{tests,unit,decode}.log`。
+- CADDXNEXUS编译通过：Nov 11 2026 14:37:27，RAM102944/126976、FLASH1 442871/507904。
+  HEX SHA256 `5fdf1715b8572b3ce3f9e8de53a3875fa4947c02fc41393e6559353026478d5c`。
+  ESP32-S3/IDF5.4.3编译通过；激活脚本复用既有环境，构建需用该环境的 `python`，
+  `python3`路径与已有CMake缓存不同会被IDF拒绝。证据 `/tmp/ascent-1ms-{build,esp-build}.log`。
+  packs固件、协议、增量源码同步；此次1ms版本未进行实板验证。
+
+## 前版实现：每包I起头，保留原定时I（2026-11-11 上午）
 
 - 本轮目标 CADDXNEXUS。按最新需求恢复原版约32ms定时I、原采样点和低速回退；
   包首P改编码为I，包内原定时I保留，不重置定时周期，不固定每包P数。

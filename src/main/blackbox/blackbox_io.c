@@ -142,7 +142,6 @@ void blackboxWrite(uint8_t value)
 #ifdef USE_ASCENT
     case BLACKBOX_DEVICE_ASCENT:
         ascentWriteByte(value);
-        debug[1]++;
         break;
 #endif
 #ifdef USE_FLASHFS

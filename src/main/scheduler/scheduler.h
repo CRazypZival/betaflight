@@ -108,6 +108,9 @@ typedef enum {
     /* Actual tasks */
     TASK_SYSTEM = 0,
     TASK_MAIN,
+#ifdef USE_ASCENT
+    TASK_ASCENT,
+#endif
     TASK_GYRO,
     TASK_FILTER,
     TASK_PID,

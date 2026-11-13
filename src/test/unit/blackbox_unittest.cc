@@ -473,6 +473,7 @@ bool ascentNeedsIFrame(void) { return false; }
 bool ascentBeginRebase(void) { return false; }
 void ascentFlushPacket(void) {}
 void ascentForceIFrame(void) {}
+void ascentRecordLogTime(uint32_t, uint32_t) {}
 void ascentWriteByte(uint8_t) {}
 void ascentBeginHeader(void) {}
 void ascentEndHeader(void) {}

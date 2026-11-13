@@ -8264,9 +8264,56 @@ typedef struct {
 // some commands and are skipped safely. Prints all commands when cmdline is empty.
 RAM_CODE STATIC_UNIT_TESTED void cliHelp(const char *cmdName, char *cmdline);
 
+#ifdef USE_ASCENT
+static void cliAscent(const char *cmdName, char *cmdline)
+{
+    UNUSED(cmdName);
+    if (cmdline && *cmdline) {
+        // `ascent gap <us>` sets the inter-packet gap for a bench sweep;
+        // `ascent reset` zeroes the counters so each sweep point starts clean.
+        char tokenBuffer[CLI_IN_BUFFER_SIZE];
+        strncpy(tokenBuffer, cmdline, sizeof(tokenBuffer) - 1);
+        tokenBuffer[sizeof(tokenBuffer) - 1] = '\0';
+
+        char *saveptr = NULL;
+        char *sub = strtok_r(tokenBuffer, " ", &saveptr);
+        if (!sub) {
+            cliPrintLine("usage: ascent [gap <us> | reset]");
+            return;
+        }
+        if (!strcasecmp(sub, "gap")) {
+            char *arg = strtok_r(NULL, " ", &saveptr);
+            if (arg) {
+                const unsigned long value = strtoul(arg, NULL, 10);
+                ascentSetFrameGap((uint16_t)MIN(value, 65535UL));
+            }
+            cliPrintLinef("gap_us=%u", ascentGetFrameGap());
+            return;
+        }
+        if (!strcasecmp(sub, "reset")) {
+            ascentResetStats();
+            cliPrintLine("counters cleared");
+            return;
+        }
+        cliPrintLine("usage: ascent [gap <us> | reset]");
+        return;
+    }
+    const ascentStats_t s = *ascentGetStats();
+    cliPrintLinef("DATA packets=%u bytes=%u HEADER packets=%u bytes=%u polls=%u", s.dataPackets, s.dataBytes, s.headerPackets, s.headerBytes, s.polls);
+    cliPrintLinef("queued packets=%u bytes=%u ring_high=%u", s.queuedPackets, s.queuedBytes, s.ringHighWater);
+    cliPrintLinef("drop packets=%u main=%u aux=%u oversized=%u", s.droppedPackets, s.droppedMainFrames, s.droppedAuxFrames, s.oversizedFrames);
+    cliPrintLinef("retry=%u ack_ok=%u ack_fail=%u rx_error=%u dma_timeout=%u queue_error=%u", s.retries, s.ackSuccess, s.ackFailure, s.rxErrors, s.dmaTimeouts, s.queueErrors);
+    cliPrintLinef("ring=%u/%u idle_starved=%u idle_blocked=%u drop_run_max=%u", s.ringHighWater, (unsigned)ASCENT_RING_SIZE, s.idleStarved, s.idleBlocked, s.dropRunMax);
+    cliPrintLinef("us dma_max=%u gap_min=%u gap_max=%u update_max=%u update_gap_max=%u log_max=%u log_overruns=%u", s.dmaMaxUs, s.gapMinUs, s.gapMaxUs, s.updateMaxUs, s.updateGapMaxUs, s.logMaxUs, s.logOverruns);
+}
+#endif
+
 // should be sorted a..z for bsearch()
 const clicmd_t cmdTable[] = {
     CLI_COMMAND_DEF("adjrange", "configure adjustment ranges", "<index> <unused> <range channel> <start> <end> <function> <select channel> [<center> <scale>]", cliAdjustmentRange),
+#ifdef USE_ASCENT
+    CLI_COMMAND_DEF("ascent", "show SPI log counters since boot", NULL, cliAscent),
+#endif
     CLI_COMMAND_DEF("aux", "configure modes", "<index> <mode> <aux> <start> <end> <logic>", cliAux),
 #ifdef USE_CLI_BATCH
     CLI_COMMAND_DEF("batch", "start or end a batch of commands", "start | end", cliBatch),

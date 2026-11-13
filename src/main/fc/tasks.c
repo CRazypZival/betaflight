@@ -130,10 +130,6 @@ static void taskMain(timeUs_t currentTimeUs)
 {
     UNUSED(currentTimeUs);
 
-#ifdef USE_ASCENT
-    ascentUpdate();
-#endif
-
 #ifdef USE_SDCARD
     afatfs_poll();
 #endif
@@ -142,6 +138,19 @@ static void taskMain(timeUs_t currentTimeUs)
     flashfsEraseAsync();
 #endif
 }
+
+#ifdef USE_ASCENT
+// The SPI log sender follows the gyro/PID loop rate so a packet that finishes
+// its DMA transfer plus the 1 ms inter-frame gap can be queued on the very next
+// slot instead of waiting for a slower tick. Its per-invocation cost therefore
+// has to stay well inside one loop period - see the buffer handling in
+// ascentUpdateAt().
+static void taskAscent(timeUs_t currentTimeUs)
+{
+    UNUSED(currentTimeUs);
+    ascentUpdate();
+}
+#endif
 
 static void taskHandleSerial(timeUs_t currentTimeUs)
 {
@@ -375,6 +384,9 @@ task_attribute_t task_attributes[TASK_COUNT] = {
 
     [TASK_SYSTEM] = DEFINE_TASK("SYSTEM", "LOAD", NULL, taskSystemLoad, TASK_PERIOD_HZ(10), TASK_PRIORITY_MEDIUM_HIGH),
     [TASK_MAIN] = DEFINE_TASK("SYSTEM", "UPDATE", NULL, taskMain, TASK_PERIOD_HZ(1000), TASK_PRIORITY_MEDIUM_HIGH),
+#ifdef USE_ASCENT
+    [TASK_ASCENT] = DEFINE_TASK("ASCENT", "TX", NULL, taskAscent, TASK_GYROPID_DESIRED_PERIOD, TASK_PRIORITY_MEDIUM),
+#endif
     [TASK_SERIAL] = DEFINE_TASK("SERIAL", NULL, NULL, taskHandleSerial, TASK_PERIOD_HZ(100), TASK_PRIORITY_LOW), // 100 Hz should be enough to flush up to 115 bytes @ 115200 baud
     [TASK_BATTERY_ALERTS] = DEFINE_TASK("BATTERY_ALERTS", NULL, NULL, taskBatteryAlerts, TASK_PERIOD_HZ(5), TASK_PRIORITY_MEDIUM),
     [TASK_BATTERY_VOLTAGE] = DEFINE_TASK("BATTERY_VOLTAGE", NULL, NULL, batteryUpdateVoltage, TASK_PERIOD_HZ(SLOW_VOLTAGE_TASK_FREQ_HZ), TASK_PRIORITY_MEDIUM), // Freq may be updated in tasksInit
@@ -526,6 +538,10 @@ void tasksInit(void)
     schedulerInit();
 
     setTaskEnabled(TASK_MAIN, true);
+
+#ifdef USE_ASCENT
+    setTaskEnabled(TASK_ASCENT, true);
+#endif
 
     setTaskEnabled(TASK_SERIAL, true);
     rescheduleTask(TASK_SERIAL, TASK_PERIOD_HZ(serialConfig()->serial_update_rate_hz));

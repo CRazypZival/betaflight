@@ -5,6 +5,7 @@
 #include "driver/spi_slave.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_timer.h"
 
 #define PIN_MOSI 10
 #define PIN_MISO 11
@@ -39,6 +40,34 @@ DMA_ATTR static uint8_t rxbuf[TRANS_BYTES];
 DMA_ATTR static uint8_t txbuf[TRANS_BYTES];
 
 static uint8_t pendingChunks;
+static struct {
+    uint32_t transactions, wireBytes, dataPackets, dataBytes, headerPackets, headerBytes;
+    uint32_t storedPackets, storedBytes, gatedPackets, storageDrops, storageErrors, persistErrors;
+    uint32_t crcErrors, lengthErrors, partialPackets, sequenceGaps, sequenceMissing, sequenceRepeats;
+    uint32_t waitTimeouts, ackSuccess, ackFailure, processMaxUs, storageMaxUs, processOverruns;
+} stats;
+static bool haveSequence;
+static uint8_t lastSequence;
+static int64_t lastReportUs;
+
+static void report_stats(void)
+{
+    const int64_t now = esp_timer_get_time();
+    if (now - lastReportUs < 1000000) return;
+    lastReportUs = now;
+    ESP_LOGI(TAG, "RX txn=%lu wire=%lu DATA=%lu/%lu HEADER=%lu/%lu stored=%lu/%lu gated=%lu drop=%lu io=%lu persist=%lu",
+        (unsigned long)stats.transactions, (unsigned long)stats.wireBytes,
+        (unsigned long)stats.dataPackets, (unsigned long)stats.dataBytes,
+        (unsigned long)stats.headerPackets, (unsigned long)stats.headerBytes,
+        (unsigned long)stats.storedPackets, (unsigned long)stats.storedBytes,
+        (unsigned long)stats.gatedPackets, (unsigned long)stats.storageDrops,
+        (unsigned long)stats.storageErrors, (unsigned long)stats.persistErrors);
+    ESP_LOGI(TAG, "RX crc=%lu length=%lu partial=%lu seq_gap=%lu missing_mod256=%lu repeat=%lu wait_timeout=%lu ACK=%lu/%lu process_max_us=%lu storage_max_us=%lu over_1ms=%lu",
+        (unsigned long)stats.crcErrors, (unsigned long)stats.lengthErrors, (unsigned long)stats.partialPackets,
+        (unsigned long)stats.sequenceGaps, (unsigned long)stats.sequenceMissing, (unsigned long)stats.sequenceRepeats,
+        (unsigned long)stats.waitTimeouts, (unsigned long)stats.ackSuccess, (unsigned long)stats.ackFailure,
+        (unsigned long)stats.processMaxUs, (unsigned long)stats.storageMaxUs, (unsigned long)stats.processOverruns);
+}
 
 static bool storage_load(void)
 {
@@ -59,27 +88,34 @@ static bool storage_load(void)
 
 static void storage_persist_length(void)
 {
-    esp_partition_erase_range(store, 0, HEADER_SIZE);
-    const uint32_t hdr[2] = { HDR_MAGIC, written };
-    esp_partition_write(store, 0, hdr, sizeof(hdr));
-}
-
-static void storage_append(const uint8_t *data, uint16_t n)
-{
-    if (storageFull || written + n > capacity) {
-        storageFull = true;
-        ESP_LOGW(TAG, "full, dropping %u bytes", n);
+    if (esp_partition_erase_range(store, 0, HEADER_SIZE) != ESP_OK) {
+        stats.persistErrors++;
         return;
     }
+    const uint32_t hdr[2] = { HDR_MAGIC, written };
+    if (esp_partition_write(store, 0, hdr, sizeof(hdr)) != ESP_OK) stats.persistErrors++;
+}
+
+static bool storage_append(const uint8_t *data, uint16_t n)
+{
+    const int64_t start = esp_timer_get_time();
+    if (storageFull || written + n > capacity) {
+        storageFull = true;
+        stats.storageDrops++;
+        return false;
+    }
     if (esp_partition_write(store, HEADER_SIZE + written, data, n) != ESP_OK) {
-        ESP_LOGW(TAG, "write fail at %u", (unsigned)written);
-        return;
+        stats.storageErrors++;
+        return false;
     }
     written += n;
     if (++pendingChunks >= 16) {
         pendingChunks = 0;
         storage_persist_length();
     }
+    const uint32_t elapsed = esp_timer_get_time() - start;
+    if (elapsed > stats.storageMaxUs) stats.storageMaxUs = elapsed;
+    return true;
 }
 
 static uint8_t crc8_dvb_s2(uint8_t crc, const uint8_t *data, int len)
@@ -173,6 +209,8 @@ static int receive_header(const uint8_t *p, uint16_t len, uint8_t *resp)
     memcpy(ack, p, 4);
     memcpy(ack + 4, p + 8, 4);
     ack[8] = valid ? 0 : 1;
+    if (valid) stats.ackSuccess++;
+    else stats.ackFailure++;
     ESP_LOGI(TAG, "HEADER_ACK session=%lu status=%u stored=%lu", (unsigned long)session, ack[8], (unsigned long)written);
     return msp_build(resp, ++outboundSequence, ASCENT_HEADER_ACK, ack, sizeof(ack));
 }
@@ -181,6 +219,8 @@ static int handle_cmd(uint16_t cmd, const uint8_t *p, uint16_t len, uint8_t *res
 {
     switch (cmd) {
     case ASCENT_HEADER:
+        stats.headerPackets++;
+        if (len >= HEADER_META) stats.headerBytes += len - HEADER_META;
         return receive_header(p, len, resp);
     case ASCENT_PING:
         if (len)
@@ -189,9 +229,16 @@ static int handle_cmd(uint16_t cmd, const uint8_t *p, uint16_t len, uint8_t *res
         return msp_build(resp, msp.flag, cmd, (const uint8_t *)"ASCENT01", 8);
 
     case ASCENT_DATA:
-        if (!header.valid || len < 1 || len > DATA_MAX)
+        stats.dataPackets++;
+        stats.dataBytes += len;
+        if (!header.valid || len < 1 || len > DATA_MAX) {
+            stats.gatedPackets++;
             return 0;
-        storage_append(p, len);
+        }
+        if (storage_append(p, len)) {
+            stats.storedPackets++;
+            stats.storedBytes += len;
+        }
         return 0;
 
     case ASCENT_STATUS:
@@ -244,7 +291,7 @@ static void msp_feed(uint8_t b)
         msp.len |= b << 8;
         msp.crc = crc8_dvb_s2(msp.crc, &b, 1);
         if (msp.len > MSP_MAX_PAYLOAD) {
-            ESP_LOGW(TAG, "payload too big %u", msp.len);
+            stats.lengthErrors++;
             msp.state = P_IDLE;
         } else {
             msp.got = 0;
@@ -259,13 +306,51 @@ static void msp_feed(uint8_t b)
         break;
     case P_CRC:
         if (b == msp.crc) {
+            if (haveSequence) {
+                const uint8_t delta = msp.flag - lastSequence;
+                if (!delta) stats.sequenceRepeats++;
+                else if (delta != 1) {
+                    stats.sequenceGaps++;
+                    stats.sequenceMissing += delta - 1;
+                }
+            }
+            haveSequence = true;
+            lastSequence = msp.flag;
             resp_len = handle_cmd(msp.cmd, msp.payload, msp.len, respbuf);
         } else {
-            ESP_LOGW(TAG, "crc err cmd=0x%04x", msp.cmd);
+            stats.crcErrors++;
         }
         msp.state = P_IDLE;
         break;
     }
+}
+
+static void receive_transaction(unsigned bits)
+{
+    stats.transactions++;
+    stats.wireBytes += bits / 8;
+    if (bits > TRANS_BYTES * 8 || bits % 8) {
+        stats.lengthErrors++;
+        return;
+    }
+    msp.state = P_IDLE;
+    for (unsigned i = 0; i < bits / 8; i++) msp_feed(rxbuf[i]);
+    if (msp.state != P_IDLE) stats.partialPackets++;
+    msp.state = P_IDLE;
+}
+
+static void wait_transaction(spi_slave_transaction_t **result)
+{
+    esp_err_t error;
+    do {
+        error = spi_slave_get_trans_result(SPI2_HOST, result, pdMS_TO_TICKS(1000));
+        if (error == ESP_ERR_TIMEOUT) {
+            stats.waitTimeouts++;
+            report_stats();
+        }
+        // A timed-out wait still owns this transaction and its DMA buffers.
+    } while (error == ESP_ERR_TIMEOUT);
+    ESP_ERROR_CHECK(error);
 }
 
 static bool selftest(void)
@@ -351,15 +436,17 @@ void app_main(void)
         t.user = NULL;
 
         ESP_ERROR_CHECK(spi_slave_queue_trans(SPI2_HOST, &t, portMAX_DELAY));
-        ESP_ERROR_CHECK(spi_slave_get_trans_result(SPI2_HOST, &ret, portMAX_DELAY));
+        report_stats();
+        wait_transaction(&ret);
 
-        int n = ret->trans_len / 8;
-        msp.state = P_IDLE;
-        for (int i = 0; i < n; i++)
-            msp_feed(rxbuf[i]);
+        const int64_t start = esp_timer_get_time();
+        receive_transaction(ret->trans_len);
         if (!header.session && ++requestTicks >= 250 && !resp_len) {
             requestTicks = 0;
             resp_len = msp_build(respbuf, ++outboundSequence, ASCENT_HEADER_REQ, (const uint8_t[4]){0}, 4);
         }
+        const uint32_t elapsed = esp_timer_get_time() - start;
+        if (elapsed > stats.processMaxUs) stats.processMaxUs = elapsed;
+        if (elapsed > 1000) stats.processOverruns++;
     }
 }

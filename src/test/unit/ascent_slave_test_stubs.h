@@ -5,6 +5,9 @@
 #include <assert.h>
 #define DMA_ATTR
 #define ESP_OK 0
+#define ESP_ERR_TIMEOUT 0x107
+#define pdMS_TO_TICKS(x) (x)
+int64_t esp_timer_get_time(void);
 #define ESP_LOGI(tag, ...) do { (void)(tag); if (0) printf(__VA_ARGS__); } while (0)
 #define ESP_LOGD ESP_LOGI
 #define ESP_LOGW ESP_LOGI

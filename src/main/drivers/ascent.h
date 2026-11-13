@@ -35,6 +35,23 @@
 #define ASCENT_MSP_HEADER_REQ 0x5A12
 #define ASCENT_MSP_HEADER_ACK 0x5A13
 
+typedef struct ascentStats_s {
+    uint32_t dataPackets, dataBytes, headerPackets, headerBytes, polls;
+    uint32_t queuedPackets, queuedBytes, droppedPackets, droppedMainFrames, droppedAuxFrames, oversizedFrames;
+    uint32_t retries, ackSuccess, ackFailure, rxErrors, dmaTimeouts, queueErrors;
+    uint32_t ringHighWater, dmaMaxUs, gapMinUs, gapMaxUs, updateMaxUs, updateGapMaxUs;
+    uint32_t logMaxUs, logOverruns;
+    // Why a scheduling slot produced no DATA: starved = ring empty or packet sealed,
+    // blocked = SPI busy / gap not elapsed. Separates producer stalls from bus contention.
+    uint32_t idleStarved, idleBlocked, dropRunMax, dropRuns;
+} ascentStats_t;
+
+const ascentStats_t *ascentGetStats(void);
+void ascentResetStats(void);
+void ascentSetFrameGap(uint16_t us);
+uint16_t ascentGetFrameGap(void);
+void ascentRecordLogTime(uint32_t elapsedUs, uint32_t budgetUs);
+
 void ascentInit(void);
 void ascentUpdate(void);
 void ascentBeginHeader(void);
@@ -55,9 +72,5 @@ int ascentWriteFree(void);
 bool ascentFlushed(void);
 bool ascentIsAvailable(void);
 
-#include <string.h>
-static inline void ascentWriteByte(uint8_t value)
-{
-    ascentWrite(&value, 1);
-}
+void ascentWriteByte(uint8_t value);
 #endif

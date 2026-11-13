@@ -2127,6 +2127,10 @@ STATIC_UNIT_TESTED void blackboxAdvanceIterationTimers(void)
 // Called once every FC loop in order to log the current state
 STATIC_UNIT_TESTED void blackboxLogIteration(timeUs_t currentTimeUs)
 {
+#ifdef USE_ASCENT
+    const bool measure = blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT;
+    const uint32_t startedUs = measure ? micros() : 0;
+#endif
     // Write a keyframe every blackboxIInterval frames so we can resynchronise upon missing frames
     if (blackboxShouldLogIFrame()) {
         /*
@@ -2189,6 +2193,9 @@ STATIC_UNIT_TESTED void blackboxLogIteration(timeUs_t currentTimeUs)
 
     //Flush every iteration so that our runtime variance is minimized
     blackboxDeviceFlush();
+#ifdef USE_ASCENT
+    if (measure) ascentRecordLogTime(micros() - startedUs, targetPidLooptime);
+#endif
 }
 
 /**

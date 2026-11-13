@@ -48,6 +48,7 @@ void ascentFixtureTick(unsigned us)
             fputc(length >> 8, capture);
             assert(fwrite(p + 8, 1, length, capture) == length);
         }
+        pending[0].callback(0);
         pending = NULL;
     }
     ascentUpdate();

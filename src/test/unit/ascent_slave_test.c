@@ -4,12 +4,16 @@
 static uint8_t media[32768];
 static esp_partition_t partition = { .size = sizeof(media) };
 static unsigned writes;
+static bool failWrite, failErase;
+static unsigned waitCalls, queueCalls, timeoutsRemaining;
+static spi_slave_transaction_t waitedTransaction;
+int64_t esp_timer_get_time(void) { static int64_t now; return ++now; }
 esp_err_t esp_partition_read(const esp_partition_t *p, uint32_t a, void *d, uint32_t n)
 { assert(a <= p->size && n <= p->size - a); memcpy(d, media + a, n); return ESP_OK; }
 esp_err_t esp_partition_write(const esp_partition_t *p, uint32_t a, const void *d, uint32_t n)
-{ assert(a <= p->size && n <= p->size - a); memcpy(media + a, d, n); writes++; return ESP_OK; }
+{ assert(a <= p->size && n <= p->size - a); if (failWrite) return -1; memcpy(media + a, d, n); writes++; return ESP_OK; }
 esp_err_t esp_partition_erase_range(const esp_partition_t *p, uint32_t a, uint32_t n)
-{ assert(a <= p->size && n <= p->size - a); memset(media + a, 0xFF, n); return ESP_OK; }
+{ assert(a <= p->size && n <= p->size - a); if (failErase) return -1; memset(media + a, 0xFF, n); return ESP_OK; }
 const esp_partition_t *esp_partition_find_first(int t, esp_partition_type_t st, const char *n)
 { (void)t; (void)st; (void)n; return &partition; }
 const char *esp_err_to_name(esp_err_t e) { (void)e; return "OK"; }
@@ -20,9 +24,9 @@ int xTaskCreate(void (*f)(void *), const char *n, unsigned s, void *p, unsigned 
 int spi_slave_initialize(int h, const spi_bus_config_t *b, const spi_slave_interface_config_t *s, int d)
 { (void)h; (void)b; (void)s; (void)d; return 0; }
 int spi_slave_queue_trans(int h, spi_slave_transaction_t *t, int d)
-{ (void)h; (void)t; (void)d; return 0; }
+{ (void)h; (void)t; (void)d; queueCalls++; return 0; }
 int spi_slave_get_trans_result(int h, spi_slave_transaction_t **t, int d)
-{ (void)h; (void)t; (void)d; return 0; }
+{ (void)h; (void)d; waitCalls++; if (timeoutsRemaining) { timeoutsRemaining--; return ESP_ERR_TIMEOUT; } *t = &waitedTransaction; return 0; }
 
 static void request(uint8_t seq, uint16_t cmd, const uint8_t *p, uint16_t n)
 {
@@ -132,5 +136,46 @@ int main(void)
     esp_partition_read(store, 0, hdr, sizeof(hdr));
     assert(hdr[0] == HDR_MAGIC && hdr[1] == written);
     puts("PASS length persisted to header sector");
+
+    memset(&stats, 0, sizeof(stats)); haveSequence = false;
+    request(254, ASCENT_DATA, data, 20);
+    request(255, ASCENT_DATA, data, 20);
+    request(0, ASCENT_DATA, data, 20);
+    request(3, ASCENT_DATA, data, 20);
+    request(3, ASCENT_DATA, data, 20);
+    assert(stats.dataPackets == 5 && stats.dataBytes == 100);
+    assert(stats.storedPackets == 5 && stats.storedBytes == 100);
+    assert(stats.sequenceGaps == 1 && stats.sequenceMissing == 2 && stats.sequenceRepeats == 1);
+    failWrite = true; request(4, ASCENT_DATA, data, 20); failWrite = false;
+    assert(stats.dataPackets == 6 && stats.storedPackets == 5 && stats.storageErrors == 1);
+    storageFull = true; request(5, ASCENT_DATA, data, 20); storageFull = false;
+    assert(stats.storageDrops == 1 && stats.storedPackets == 5);
+    header.valid = false; request(6, ASCENT_DATA, data, 20);
+    assert(stats.gatedPackets == 1 && stats.dataPackets == 8);
+    failErase = true; storage_persist_length(); failErase = false;
+    failWrite = true; storage_persist_length(); failWrite = false;
+    assert(stats.persistErrors == 2);
+    puts("PASS receive/store/drop counters, sequence rollover/gaps/repeats, flash failures");
+
+    int length = msp_build(rxbuf, 7, ASCENT_DATA, data, 20);
+    rxbuf[length - 1] ^= 1;
+    receive_transaction(length * 8);
+    assert(stats.crcErrors == 1);
+    receive_transaction(8 * 8);
+    assert(stats.partialPackets == 1);
+    receive_transaction(TRANS_BYTES * 8 + 8);
+    receive_transaction(7);
+    assert(stats.lengthErrors == 2 && stats.transactions == 4);
+    puts("PASS CRC, partial and oversized transaction counters with bounded receive loop");
+
+    const unsigned queued = queueCalls;
+    memset(txbuf, 0xA5, sizeof(txbuf));
+    spi_slave_transaction_t *result = NULL;
+    timeoutsRemaining = 2;
+    wait_transaction(&result);
+    assert(waitCalls == 3 && stats.waitTimeouts == 2 && queueCalls == queued);
+    assert(result == &waitedTransaction);
+    for (unsigned i = 0; i < sizeof(txbuf); i++) assert(txbuf[i] == 0xA5);
+    puts("PASS wait timeout retains queued transaction and DMA buffers without requeue");
     return 0;
 }

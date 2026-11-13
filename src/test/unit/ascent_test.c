@@ -34,6 +34,7 @@ void spiSequence(const extDevice_t *dev, busSegment_t *s)
 static void completeDMA(void)
 {
     busSegment_t *s = pendingSegments;
+    assert(s[0].callback(0) == BUS_READY);
     pendingSegments = NULL;
     assert(s[0].negateCS && !s[1].len && !s[1].negateCS);
     uint8_t *tx = s[0].u.buffers.txData;
@@ -278,6 +279,54 @@ int main(void)
     assert(frames == 260 && lastSeq == 4 && writePtr == 520);
     puts("PASS sequence rollover and packet delivery");
 
+    reset();
+    assert(putFrame('I', 100)); ascentFlushPacket(); tick();
+    clockUs = dmaUntil; completeDMA();
+    const uint32_t completedAt = transaction.completedUs;
+    // The default inter-packet gap is a tunable; assert against the configured
+    // value rather than a literal so changing the default cannot silently
+    // invalidate this test.
+    const uint32_t defaultGap = ascentGetFrameGap();
+    clockUs = completedAt + defaultGap - 100;
+    ascentUpdate();
+    assert(!pendingSegments && transaction.nextFrameUs == completedAt + defaultGap);
+    assert(stats.dataPackets == 1 && stats.dataBytes == 100 && stats.dmaMaxUs >= 100);
+    assert(putFrame('I', 100)); ascentFlushPacket();
+    clockUs = completedAt + defaultGap;
+    ascentUpdate();
+    assert(pendingSegments && stats.gapMinUs >= defaultGap && stats.gapMinUs < defaultGap + 10);
+    puts("PASS gap starts in DMA callback, completed DATA counted once, no extra scheduling turn");
+
+    reset(); assert(putFrame('I', 100)); ascentFlushPacket(); tick();
+    clockUs = dmaUntil; completeDMA();
+    sharedBusyUntil = clockUs + 300000;
+    clockUs += 150000; ascentUpdate();
+    assert(stats.dataPackets == 1 && !stats.dmaTimeouts && ascentIsAvailable());
+    puts("PASS delayed task and another SPI user do not cause false DMA timeout");
+
+    reset(); clockUs = UINT32_MAX - 400;
+    sharedBusyUntil = clockUs;
+    assert(putFrame('I', 100)); ascentFlushPacket();
+    transaction.nextFrameUs = clockUs;
+    ascentUpdate(); clockUs = dmaUntil; completeDMA();
+    const uint32_t wrapEnd = transaction.completedUs;
+    clockUs = wrapEnd + 1001; ascentUpdate();
+    assert(pendingSegments && !stats.dmaTimeouts);
+    puts("PASS gap and completion timestamps wrap safely");
+
+    reset(); assert(putFrame('I', 100)); ascentFlushPacket(); tick();
+    dmaUntil = clockUs + 200000; drain(110);
+    assert(stats.dmaTimeouts == 1 && !stats.dataPackets);
+    drain(20); assert(stats.dmaTimeouts == 1);
+    ascentRecordLogTime(600, 312); ascentRecordLogTime(100, 312);
+    assert(stats.logMaxUs == 600 && stats.logOverruns == 1);
+    puts("PASS DMA timeout counted once and encoder loop overrun measured");
+
+    reset(); assert(putFrame('I', 100)); ascentFlushPacket();
+    memset(packetEnds, 0, sizeof(packetEnds)); tick();
+    assert(stats.queueErrors == 1 && !ascentIsAvailable() && !pendingSegments);
+    puts("PASS corrupted packet boundary stops bounded scan without looping forever");
+
     reset(); ascentCancelLog();
     replyLength = buildFrame(reply, 9, ASCENT_MSP_HEADER_REQ, (const uint8_t[4]){0}, 4);
     deliverReply();
@@ -349,7 +398,7 @@ int main(void)
     for (unsigned i = 0; i < 20; i++) tick();
     assert(header.state == HEADER_SENDING && !header.sent);
     dmaUntil = clockUs; tick();
-    assert(header.state == HEADER_WAIT_ACK && cmp32(header.ackDeadline, clockUs) > 199000);
+    assert(header.state == HEADER_WAIT_ACK && cmp32(header.ackDeadline, clockUs) > 99000);
     puts("PASS ACK timeout starts only after end-packet DMA completion");
 
     reset(); ascentBeginHeader(); ascentWrite(data, 40); ascentEndHeader(); tick();

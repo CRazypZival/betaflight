@@ -31,6 +31,7 @@ bool ascentFlushed(void);
 bool ascentIsAvailable(void);
 
 typedef void spiResource_t;
+typedef enum { BUS_READY, BUS_BUSY, BUS_ABORT } busStatus_e;
 typedef struct {
     struct { struct { int csnPin; } spi; } busType_u;
 } extDevice_t;
@@ -38,6 +39,7 @@ typedef struct {
     union { struct { uint8_t *txData, *rxData; } buffers; } u;
     int len;
     bool negateCS;
+    busStatus_e (*callback)(uintptr_t);
 } busSegment_t;
 typedef struct {
     uint32_t flashType, pageSize, pagesPerSector, sectorSize, sectors, totalSize;
