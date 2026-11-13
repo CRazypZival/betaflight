@@ -24,6 +24,8 @@
 
 #include "platform.h"
 
+#include "blackbox/blackbox.h"
+
 #include "build/debug.h"
 
 #include "cli/cli.h"
@@ -141,14 +143,21 @@ static void taskMain(timeUs_t currentTimeUs)
 
 #ifdef USE_ASCENT
 // The SPI log sender follows the gyro/PID loop rate so a packet that finishes
-// its DMA transfer plus the 1 ms inter-frame gap can be queued on the very next
-// slot instead of waiting for a slower tick. Its per-invocation cost therefore
-// has to stay well inside one loop period - see the buffer handling in
-// ascentUpdateAt().
+// its DMA transfer plus the configured inter-frame gap can be queued on the
+// very next slot instead of waiting for a slower tick. Its per-invocation cost
+// therefore has to stay well inside one loop period - see the buffer handling
+// in ascentUpdateAt().
+//
+// The device check is essential: ascentInit() marks the link available at boot
+// regardless of configuration, so without it the driver keeps clocking idle
+// poll frames at the loop rate (measured ~3.7k/s) even when the blackbox device
+// is NONE, which costs real CPU for a device nobody selected.
 static void taskAscent(timeUs_t currentTimeUs)
 {
     UNUSED(currentTimeUs);
-    ascentUpdate();
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
+        ascentUpdate();
+    }
 }
 #endif
 
@@ -540,7 +549,10 @@ void tasksInit(void)
     setTaskEnabled(TASK_MAIN, true);
 
 #ifdef USE_ASCENT
-    setTaskEnabled(TASK_ASCENT, true);
+    // Only schedule the SPI sender when ASCENT is the selected backend, so the
+    // other device modes pay nothing for it. blackbox_device is a hardware
+    // setting and takes effect at boot, so deciding here is enough.
+    setTaskEnabled(TASK_ASCENT, blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT);
 #endif
 
     setTaskEnabled(TASK_SERIAL, true);
