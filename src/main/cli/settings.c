@@ -233,10 +233,10 @@ static const char * const lookupTableBlackboxDevice[] = {
     "SPIFLASH",
     "SDCARD",
     "SERIAL",
-    "ASCENT",
 #ifdef USE_BLACKBOX_VIRTUAL
     "VIRTUAL",
 #endif
+    "ASCENT",
 };
 
 static const char * const lookupTableBlackboxMode[] = {

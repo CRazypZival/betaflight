@@ -773,11 +773,19 @@ static void osdGetBlackboxStatusString(char * buff)
         break;
 #endif
 
-    default:
+#ifdef USE_ASCENT
+    case BLACKBOX_DEVICE_ASCENT:
+        // No capacity to report; the link either works or it doesn't.
         tfp_sprintf(buff, storageDeviceIsWorking ? "OK" : "FAULT");
         return;
+#endif
+
+    default:
+        break;
     }
 
+    // Some devices (VIRTUAL, and any future no-capacity backend) reach here
+    // with storageTotal == 0; dividing by it faulted the CPU on lock.
     if (storageDeviceIsWorking && storageTotal > 0) {
         const uint16_t storageUsedPercent = (storageUsed * 100) / storageTotal;
         tfp_sprintf(buff, "%d%%", storageUsedPercent);

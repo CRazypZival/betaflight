@@ -30,8 +30,15 @@ typedef enum BlackboxDevice {
     BLACKBOX_DEVICE_FLASH = 1,
     BLACKBOX_DEVICE_SDCARD = 2,
     BLACKBOX_DEVICE_SERIAL = 3,
-    BLACKBOX_DEVICE_ASCENT = 4,
-    BLACKBOX_DEVICE_VIRTUAL = 5,
+    // VIRTUAL only exists on simulator targets, so the two entries below must
+    // stay conditional to keep this enum in lockstep with
+    // lookupTableBlackboxDevice[]. On real targets VIRTUAL is absent and
+    // ASCENT takes index 4; on SITL it is 5. ASCENT is new, so no stored
+    // configuration depends on its value.
+#ifdef USE_BLACKBOX_VIRTUAL
+    BLACKBOX_DEVICE_VIRTUAL,
+#endif
+    BLACKBOX_DEVICE_ASCENT,
 } BlackboxDevice_e;
 
 typedef enum BlackboxMode {

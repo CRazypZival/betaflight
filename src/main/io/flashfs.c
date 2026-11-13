@@ -44,11 +44,6 @@
 #include "common/maths.h"
 #include "common/printf.h"
 #include "drivers/flash/flash.h"
-#ifdef USE_ASCENT
-#include "drivers/ascent.h"
-#include "blackbox/blackbox.h"
-#include "fc/runtime_config.h"
-#endif
 #include "drivers/light_led.h"
 #include "drivers/time.h"
 
@@ -66,30 +61,16 @@ static flashfsState_e flashfsState = FLASHFS_IDLE;
 static flashSector_t eraseSectorCurrent = 0;
 static bool eraseOperationIsChipErase = false;
 
-#ifdef USE_ASCENT
-#define FLASHFS_BUFFER_ALLOCATION 2048
-#else
 #define FLASHFS_BUFFER_ALLOCATION FLASHFS_WRITE_BUFFER_SIZE
-#endif
 static DMA_DATA_ZERO_INIT uint8_t flashWriteBuffer[FLASHFS_BUFFER_ALLOCATION];
 
 static uint32_t flashfsBufferSize(void)
 {
-#ifdef USE_ASCENT
-    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
-        return FLASHFS_BUFFER_ALLOCATION;
-    }
-#endif
     return FLASHFS_WRITE_BUFFER_SIZE;
 }
 
 static uint32_t flashfsAutoFlushLength(void)
 {
-#ifdef USE_ASCENT
-    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
-        return 256;
-    }
-#endif
     return FLASHFS_WRITE_BUFFER_AUTO_FLUSH_LEN;
 }
 
@@ -103,13 +84,8 @@ static uint32_t flashfsAutoFlushLength(void)
  * The tail is advanced once a write is complete up to the location behind head. The tail is advanced
  * by a callback from the FLASH write routine. This prevents data being overwritten whilst a write is in progress.
  */
-#ifdef USE_ASCENT
-static uint16_t bufferHead = 0;
-static volatile uint16_t bufferTail = 0;
-#else
 static uint8_t bufferHead = 0;
 static volatile uint8_t bufferTail = 0;
-#endif
 
 /* Track whether the write interlock is clear, i.e. whether the buffers may be presented to the
  * device. It is cleared while a write is outstanding and set again once the completion callback
@@ -255,11 +231,6 @@ void flashfsEraseRange(uint32_t start, uint32_t end)
  */
 bool flashfsIsReady(void)
 {
-#ifdef USE_ASCENT
-    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && !ascentIsAvailable()) {
-        return false;
-    }
-#endif
     // Check for flash chip existence first, then check if idle and ready.
 
     return (flashfsIsSupported() && (flashfsState == FLASHFS_IDLE) && flashIsReady());
@@ -418,9 +389,6 @@ static int flashfsGetDirtyDataBuffers(uint8_t const *buffers[], uint32_t bufferS
 
 static bool flashfsNewData(void)
 {
-#ifdef USE_ASCENT
-    ascentUpdate();
-#endif
     return dataWritten;
 }
 
@@ -482,24 +450,6 @@ void flashfsFlushSync(void)
     uint32_t bufferSizes[2];
     int bufCount;
 
-#ifdef USE_ASCENT
-    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
-        if (ARMING_FLAG(ARMED)) {
-            return;
-        }
-        while (ascentIsAvailable() && !flashfsBufferIsEmpty()) {
-            if (!flashfsNewData()) {
-                continue;
-            }
-            bufCount = flashfsGetDirtyDataBuffers(buffers, bufferSizes);
-            if (bufCount && !flashfsWriteBuffers(buffers, bufferSizes, bufCount, true)) {
-                break;
-            }
-        }
-        return;
-    }
-#endif
-
     if (flashfsBufferIsEmpty()) {
         return; // Nothing to flush
     }
@@ -559,11 +509,6 @@ void flashfsSeekAbs(uint32_t offset)
  */
 void flashfsWriteByte(uint8_t byte)
 {
-#ifdef USE_ASCENT
-    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && !flashfsGetWriteBufferFreeSpace()) {
-        return;
-    }
-#endif
 #ifdef USE_FLASH_TEST_PRBS
     if (debugMode == DEBUG_FLASH_TEST_PRBS) {
         debug[1]++;
@@ -639,12 +584,6 @@ void flashfsWrite(const uint8_t *data, unsigned int len, bool sync)
 int flashfsReadAbs(uint32_t address, uint8_t *buffer, unsigned int len)
 {
     int bytesRead;
-
-#ifdef USE_ASCENT
-    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && ARMING_FLAG(ARMED)) {
-        return 0;
-    }
-#endif
 
     // Did caller try to read past the end of the volume?
     if (address + len > flashfsSize) {
@@ -736,11 +675,6 @@ int flashfsIdentifyStartOfFreeSpace(void)
  */
 bool flashfsIsEOF(void)
 {
-#ifdef USE_ASCENT
-    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT && !ascentIsAvailable()) {
-        return true;
-    }
-#endif
     return tailAddress >= flashfsSize;
 }
 

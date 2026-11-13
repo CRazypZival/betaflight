@@ -309,6 +309,7 @@ osd_unittest_DEFINES := \
 		USE_OSD= \
 		USE_GPS= \
 		USE_RTC_TIME= \
+		USE_ASCENT= \
 		USE_ADC_INTERNAL=
 
 link_quality_unittest_SRC := \
