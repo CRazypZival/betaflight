@@ -42,6 +42,7 @@ extern int16_t debug[];
 // receiver; `ascent gap <us>` lets a bench sweep find where the link saturates
 // without reflashing for every candidate.
 static uint16_t frameGapUs = ASCENT_FRAME_GAP_US;
+static uint16_t packetHoldUs = ASCENT_PACKET_HOLD_MIN_US;
 
 void ascentSetFrameGap(uint16_t us)
 {
@@ -53,6 +54,16 @@ void ascentSetFrameGap(uint16_t us)
 uint16_t ascentGetFrameGap(void)
 {
     return frameGapUs;
+}
+
+void ascentSetPacketHoldUs(uint16_t us)
+{
+    packetHoldUs = MIN(us, ASCENT_PACKET_HOLD_MAX_US);
+}
+
+uint16_t ascentGetPacketHoldUs(void)
+{
+    return packetHoldUs;
 }
 #define ASCENT_DMA_TIMEOUT_US    100000
 #define ASCENT_RING_MASK         (ASCENT_RING_SIZE - 1)
@@ -103,12 +114,13 @@ static uint8_t packetEnds[ASCENT_RING_SIZE / 8];
 static struct {
     uint8_t data[ASCENT_CHUNK];
     uint16_t length, mainCount, lastMainStart, lastMainLength;
+    uint32_t startedUs, lastMainUs;
 } packet;
 static uint8_t encodedFrame[ASCENT_CHUNK], rebaseFrame[ASCENT_CHUNK];
 static uint16_t encodedLength, rebaseLength;
 static bool writingFrame;
 static bool droppingFrame;
-static bool forceIFrame, rebasing, rebaseForceIFrame, packetDue;
+static bool forceIFrame, rebasing, rebaseForceIFrame;
 // Direct target for the per-byte encoder path. blackboxWrite() emits one byte at
 // a time, ~30k calls/s at 1 kHz logging, so the fast path must not repeat the
 // full "is the device ready / is a frame open / is it dropped" condition chain
@@ -187,7 +199,7 @@ void ascentCancelLog(void)
     ringHead = ringTail = committedHead = 0;
     writingFrame = droppingFrame = false;
     frameWritePtr = frameWriteEnd = NULL;
-    forceIFrame = rebasing = packetDue = false;
+    forceIFrame = rebasing = false;
     memset(&packet, 0, sizeof(packet));
     memset(packetEnds, 0, sizeof(packetEnds));
 }
@@ -373,6 +385,11 @@ static void ascentUpdateAt(uint32_t now)
         stats.retries++;
     }
 
+    if (header.state == HEADER_READY && header.recording && packet.length
+        && cmp32(now, packet.startedUs + packetHoldUs) >= 0) {
+        ascentFlushPacket();
+    }
+
     if (cmp32(now, transaction.nextFrameUs) < 0 || spiIsBusy(ascentDev)) {
         if (header.state == HEADER_READY && header.recording && committedHead != ringTail) {
             stats.idleBlocked++;
@@ -387,10 +404,8 @@ static void ascentUpdateAt(uint32_t now)
     }
 
     if (header.state == HEADER_READY && header.recording && committedHead == ringTail) {
-        packetDue = true;
-        stats.idleStarved++;
-        // The encoder seals the editable tail at the next sample boundary.
         if (packet.length) return;
+        stats.idleStarved++;
     }
 
     int length = ASCENT_POLL_BYTES;
@@ -482,7 +497,7 @@ void ascentUpdate(void)
 
 bool ascentNeedsIFrame(void)
 {
-    return !packet.length || forceIFrame || packetDue;
+    return !packet.length || forceIFrame;
 }
 
 void ascentForceIFrame(void)
@@ -521,8 +536,10 @@ static void publishPacket(unsigned length, unsigned mainCount)
 void ascentFlushPacket(void)
 {
     if (packet.length) publishPacket(packet.length, packet.mainCount);
-    packet.length = packet.mainCount = 0;
-    packetDue = false;
+    packet.length = 0;
+    packet.mainCount = 0;
+    packet.startedUs = 0;
+    packet.lastMainUs = 0;
 }
 
 bool ascentBeginRebase(void)
@@ -563,6 +580,7 @@ bool ascentEndFrame(void)
         rebasing = false;
         const unsigned tailStart = packet.lastMainStart + packet.lastMainLength;
         const unsigned tailLength = packet.length - tailStart;
+        const uint32_t lastMainUs = packet.lastMainUs;
         if (droppingFrame || rebaseLength + tailLength + encodedLength > ASCENT_CHUNK) {
             debug[3]++;
             stats.droppedAuxFrames++;
@@ -578,6 +596,8 @@ bool ascentEndFrame(void)
         packet.lastMainStart = 0;
         packet.lastMainLength = rebaseLength;
         packet.mainCount = 1;
+        packet.startedUs = lastMainUs;
+        packet.lastMainUs = lastMainUs;
         forceIFrame = rebaseForceIFrame;
         return true;
     }
@@ -599,12 +619,16 @@ bool ascentEndFrame(void)
         return false;
     }
     if (main) {
+        const uint32_t frameUs = micros();
+        if (!packet.length) packet.startedUs = frameUs;
         packet.lastMainStart = packet.length;
         packet.lastMainLength = encodedLength;
+        packet.lastMainUs = frameUs;
         packet.mainCount++;
     }
     memcpy(packet.data + packet.length, encodedFrame, encodedLength);
     packet.length += encodedLength;
+    if (packet.length == ASCENT_CHUNK) ascentFlushPacket();
     return true;
 }
 

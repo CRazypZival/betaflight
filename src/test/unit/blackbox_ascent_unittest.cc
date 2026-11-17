@@ -3,6 +3,10 @@
 #include "blackbox_unittest.cc"
 
 extern "C" {
+#include "drivers/ascent.h"
+}
+
+extern "C" {
 void blackboxAscentFixtureInit(unsigned, unsigned, bool);
 void blackboxAscentFixtureLoop(unsigned, bool, bool);
 void blackboxAscentFixtureFinish(void);
@@ -10,6 +14,32 @@ void ascentFixtureReset(void);
 void ascentFixtureStart(const char *, const char *);
 void ascentFixtureTick(unsigned);
 void ascentFixtureClose(void);
+}
+
+TEST_F(BlackboxAscentTest, PacketHoldTracksNextPFrame)
+{
+    blackboxConfigMutable()->device = BLACKBOX_DEVICE_ASCENT;
+    blackboxConfigMutable()->sample_rate = 2;
+
+    targetPidLooptime = 500;
+    blackboxInit();
+    EXPECT_EQ(4000, ascentGetPacketHoldUs());
+
+    targetPidLooptime = 1000;
+    blackboxInit();
+    EXPECT_EQ(4000, ascentGetPacketHoldUs());
+
+    targetPidLooptime = 2000;
+    blackboxInit();
+    EXPECT_EQ(8000, ascentGetPacketHoldUs());
+
+    targetPidLooptime = 4000;
+    blackboxInit();
+    EXPECT_EQ(16000, ascentGetPacketHoldUs());
+
+    blackboxConfigMutable()->sample_rate = 3;
+    blackboxInit();
+    EXPECT_EQ(4000, ascentGetPacketHoldUs());
 }
 
 TEST(BlackboxAscentIntegration, ExportActualEncoderPackets)

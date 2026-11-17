@@ -28,6 +28,8 @@
 
 #define ASCENT_TRANSACTION_MAX 256
 #define ASCENT_CHUNK (ASCENT_TRANSACTION_MAX - 9)
+#define ASCENT_PACKET_HOLD_MIN_US 4000
+#define ASCENT_PACKET_HOLD_MAX_US 16000
 #define ASCENT_RING_SIZE 4096
 #define ASCENT_HEADER_CAPACITY 16384
 #define ASCENT_MSP_DATA 0x5A10
@@ -50,6 +52,8 @@ const ascentStats_t *ascentGetStats(void);
 void ascentResetStats(void);
 void ascentSetFrameGap(uint16_t us);
 uint16_t ascentGetFrameGap(void);
+void ascentSetPacketHoldUs(uint16_t us);
+uint16_t ascentGetPacketHoldUs(void);
 void ascentRecordLogTime(uint32_t elapsedUs, uint32_t budgetUs);
 
 void ascentInit(void);

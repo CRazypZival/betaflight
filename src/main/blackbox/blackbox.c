@@ -1143,6 +1143,15 @@ static void blackboxSetLoggingIntervals(void)
         blackboxPInterval = 0;
     }
     blackboxSInterval = blackboxIInterval * 256;
+#ifdef USE_ASCENT
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
+        uint32_t packetHoldUs = ASCENT_PACKET_HOLD_MIN_US;
+        if (blackboxPInterval && blackboxPInterval < blackboxIInterval) {
+            packetHoldUs = MAX(packetHoldUs, (uint32_t)targetPidLooptime * (uint32_t)blackboxPInterval);
+        }
+        ascentSetPacketHoldUs((uint16_t)MIN(packetHoldUs, (uint32_t)ASCENT_PACKET_HOLD_MAX_US));
+    }
+#endif
 }
 
 #ifdef USE_ASCENT

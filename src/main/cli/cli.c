@@ -8269,8 +8269,8 @@ static void cliAscent(const char *cmdName, char *cmdline)
 {
     UNUSED(cmdName);
     if (cmdline && *cmdline) {
-        // `ascent gap <us>` sets the inter-packet gap for a bench sweep;
-        // `ascent reset` zeroes the counters so each sweep point starts clean.
+        // `ascent gap <us>` sets the inter-packet gap, `ascent hold <us>` sets
+        // the maximum packet fill time, and `ascent reset` clears the counters.
         char tokenBuffer[CLI_IN_BUFFER_SIZE];
         strncpy(tokenBuffer, cmdline, sizeof(tokenBuffer) - 1);
         tokenBuffer[sizeof(tokenBuffer) - 1] = '\0';
@@ -8278,7 +8278,7 @@ static void cliAscent(const char *cmdName, char *cmdline)
         char *saveptr = NULL;
         char *sub = strtok_r(tokenBuffer, " ", &saveptr);
         if (!sub) {
-            cliPrintLine("usage: ascent [gap <us> | reset]");
+            cliPrintLine("usage: ascent [gap <us> | hold <us> | reset]");
             return;
         }
         if (!strcasecmp(sub, "gap")) {
@@ -8290,12 +8290,21 @@ static void cliAscent(const char *cmdName, char *cmdline)
             cliPrintLinef("gap_us=%u", ascentGetFrameGap());
             return;
         }
+        if (!strcasecmp(sub, "hold")) {
+            char *arg = strtok_r(NULL, " ", &saveptr);
+            if (arg) {
+                const unsigned long value = strtoul(arg, NULL, 10);
+                ascentSetPacketHoldUs((uint16_t)MIN(value, 65535UL));
+            }
+            cliPrintLinef("packet_hold_us=%u", ascentGetPacketHoldUs());
+            return;
+        }
         if (!strcasecmp(sub, "reset")) {
             ascentResetStats();
             cliPrintLine("counters cleared");
             return;
         }
-        cliPrintLine("usage: ascent [gap <us> | reset]");
+        cliPrintLine("usage: ascent [gap <us> | hold <us> | reset]");
         return;
     }
     const ascentStats_t s = *ascentGetStats();
@@ -8303,7 +8312,7 @@ static void cliAscent(const char *cmdName, char *cmdline)
     cliPrintLinef("queued packets=%u bytes=%u ring_high=%u", s.queuedPackets, s.queuedBytes, s.ringHighWater);
     cliPrintLinef("drop packets=%u main=%u aux=%u oversized=%u", s.droppedPackets, s.droppedMainFrames, s.droppedAuxFrames, s.oversizedFrames);
     cliPrintLinef("retry=%u ack_ok=%u ack_fail=%u rx_error=%u dma_timeout=%u queue_error=%u", s.retries, s.ackSuccess, s.ackFailure, s.rxErrors, s.dmaTimeouts, s.queueErrors);
-    cliPrintLinef("ring=%u/%u idle_starved=%u idle_blocked=%u drop_run_max=%u", s.ringHighWater, (unsigned)ASCENT_RING_SIZE, s.idleStarved, s.idleBlocked, s.dropRunMax);
+    cliPrintLinef("ring=%u/%u idle_starved=%u idle_blocked=%u drop_run_max=%u packet_hold_us=%u", s.ringHighWater, (unsigned)ASCENT_RING_SIZE, s.idleStarved, s.idleBlocked, s.dropRunMax, ascentGetPacketHoldUs());
     cliPrintLinef("us dma_max=%u gap_min=%u gap_max=%u update_max=%u update_gap_max=%u log_max=%u log_overruns=%u", s.dmaMaxUs, s.gapMinUs, s.gapMaxUs, s.updateMaxUs, s.updateGapMaxUs, s.logMaxUs, s.logOverruns);
 }
 #endif

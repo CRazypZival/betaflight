@@ -61,6 +61,9 @@ for (const name of fs.readdirSync(directory).filter(name => name.endsWith('.pack
     const iInterval = Math.floor(32000 / looptime);
     const pInterval = 2 ** rate > iInterval ? 0 : 2 ** rate;
     assert(header.toString().includes(`H I interval:${iInterval}\nH P interval:${pInterval}\n`));
+    if (pInterval && pInterval < iInterval) {
+        assert(baseline.some(frame => frame.type === 'P'), `${name}: expected P frames`);
+    }
     const names = header.toString().match(/^H Field I name:(.+)$/m)[1].split(',');
     const expectedField = (field, t) => {
         const [, base, index] = field.match(/^(\w+)(?:\[(\d+)\])?$/);

@@ -103,6 +103,7 @@ static void reset(void)
     armingFlags = 0; systemState = SYSTEM_STATE_READY;
     frames = 0; writePtr = 0; lastSeq = 0;
     headerPackets = headerEnds = polls = replyLength = 0;
+    ascentSetPacketHoldUs(ASCENT_PACKET_HOLD_MIN_US);
     memset(receivedHeader, 0, sizeof(receivedHeader));
     memset(stream, 0, sizeof(stream));
     ringHead = ringTail = 0;
@@ -167,6 +168,7 @@ int main(void)
     assert(putFrame('P', 50));
     assert(putFrame('I', 80));
     assert(putFrame('P', 37));
+    assert(packet.length == 0 && stats.queuedPackets == 1);
     assert(!putFrame('P', 1));
     assert(putFrame('I', 80));
     ascentFlushPacket();
@@ -184,11 +186,50 @@ int main(void)
     ascentWrite(data, 99);
     assert(ascentEndFrame());
     transaction.nextFrameUs = clockUs;
-    drain(10);
-    assert(!frames);
+    drain(2);
+    assert(!frames && packet.length == 100);
     ascentFlushPacket(); drain(30);
     assert(frames == 1 && writePtr == 100);
     puts("PASS incomplete frame and editable packet tail cannot reach DMA");
+
+    reset();
+    assert(ascentGetPacketHoldUs() == ASCENT_PACKET_HOLD_MIN_US);
+    assert(putFrame('I', 40));
+    assert(putFrame('P', 20));
+    drain(3);
+    assert(!frames && packet.length == 60 && !ascentNeedsIFrame());
+    assert(stats.idleStarved == 0);
+    assert(putFrame('P', 20));
+    assert(packet.length == 80 && !ascentNeedsIFrame());
+    clockUs = packet.startedUs + 3999;
+    ascentUpdate();
+    assert(packet.length == 80 && !pendingSegments);
+    clockUs = packet.startedUs + 4000;
+    ascentUpdate();
+    assert(packet.length == 0 && pendingSegments && transaction.command == ASCENT_MSP_DATA);
+    assert(ascentNeedsIFrame());
+    clockUs = dmaUntil;
+    completeDMA();
+    assert(frames == 1 && receivedPacketEnds[0] == 80 && stream[40] == 'P');
+    puts("PASS empty SPI queue holds I/P frames together until the 4 ms deadline");
+
+    reset();
+    clockUs = UINT32_MAX - 2000;
+    holdPacket();
+    assert(putFrame('I', 40));
+    const uint32_t wrappedPacketStart = packet.startedUs;
+    clockUs = wrappedPacketStart + 3999;
+    ascentUpdate();
+    assert(packet.length == 40 && !pendingSegments);
+    clockUs = wrappedPacketStart + 4000;
+    ascentUpdate();
+    assert(packet.length == 0 && stats.queuedPackets == 1);
+    puts("PASS packet hold deadline handles micros wraparound");
+
+    reset();
+    ascentSetPacketHoldUs(ASCENT_PACKET_HOLD_MAX_US + 1);
+    assert(ascentGetPacketHoldUs() == ASCENT_PACKET_HOLD_MAX_US);
+    puts("PASS packet hold deadline is capped at 16 ms");
 
     reset(); holdPacket();
     assert(putFrame('I', 100));
