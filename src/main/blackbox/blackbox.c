@@ -2214,11 +2214,10 @@ void blackboxUpdate(timeUs_t currentTimeUs)
 {
     static blackboxState_e cacheFlushNextState;
 
-    extern int16_t debug[];
-    debug[4] = blackboxState;
-    debug[5] = blackboxConfig()->mode;
-
 #ifdef USE_ASCENT
+    if (blackboxConfig()->device == BLACKBOX_DEVICE_ASCENT) {
+        ascentRecordBlackboxState(blackboxState, blackboxConfig()->mode);
+    }
     if (blackboxConfig()->device != BLACKBOX_DEVICE_ASCENT
         && (blackboxState == BLACKBOX_STATE_WAIT_HEADER || blackboxState == BLACKBOX_STATE_HEADER_PREPARED)) {
         ascentCancelLog();

@@ -25,7 +25,6 @@
 
 #ifdef USE_ASCENT
 
-#include "build/debug.h"
 #include "common/maths.h"
 #include "drivers/ascent.h"
 #include "drivers/bus_spi.h"
@@ -33,8 +32,6 @@
 #include "drivers/time.h"
 #include "fc/runtime_config.h"
 #include "pg/bus_spi.h"
-
-extern int16_t debug[];
 
 #define ASCENT_SPI_SPEED_HZ      8000000
 #define ASCENT_FRAME_GAP_US      100
@@ -156,7 +153,19 @@ const ascentStats_t *ascentGetStats(void)
 
 void ascentResetStats(void)
 {
+    const ascentStatus_e status = stats.status;
+    const uint8_t blackboxState = stats.blackboxState;
+    const uint8_t blackboxMode = stats.blackboxMode;
     memset(&stats, 0, sizeof(stats));
+    stats.status = status;
+    stats.blackboxState = blackboxState;
+    stats.blackboxMode = blackboxMode;
+}
+
+void ascentRecordBlackboxState(uint8_t state, uint8_t mode)
+{
+    stats.blackboxState = state;
+    stats.blackboxMode = mode;
 }
 
 void ascentRecordLogTime(uint32_t elapsedUs, uint32_t budgetUs)
@@ -334,7 +343,6 @@ static void receiveMessage(void)
         } else if (p[16] == 1 && header.state == HEADER_WAIT_ACK) {
             header.offset = 0;
             header.state = HEADER_SENDING;
-            debug[7]++;
             stats.ackFailure++;
             stats.retries++;
         }
@@ -370,7 +378,7 @@ static void ascentUpdateAt(uint32_t now)
         } else if (cmp32(now, transaction.deadlineUs) >= 0) {
             // Leave the DMA buffers untouched; a late interrupt may still use them.
             ascentAvailable = false;
-            debug[0] = 8;
+            stats.status = ASCENT_STATUS_DMA_TIMEOUT;
             stats.dmaTimeouts++;
             return;
         } else {
@@ -381,7 +389,6 @@ static void ascentUpdateAt(uint32_t now)
     if (header.state == HEADER_WAIT_ACK && cmp32(now, header.ackDeadline) >= 0) {
         header.offset = 0;
         header.state = HEADER_SENDING;
-        debug[7]++;
         stats.retries++;
     }
 
@@ -399,7 +406,7 @@ static void ascentUpdateAt(uint32_t now)
 
     if (!spiUseDMA(ascentDev)) {
         ascentAvailable = false;
-        debug[0] = 9;
+        stats.status = ASCENT_STATUS_DMA_UNAVAILABLE;
         return;
     }
 
@@ -426,7 +433,6 @@ static void ascentUpdateAt(uint32_t now)
         transaction.headerEnd = !take;
         transaction.command = ASCENT_MSP_HEADER;
         transaction.payloadLength = take + ASCENT_HEADER_META;
-        debug[2]++;
     } else if (header.state == HEADER_READY && header.recording && committedHead != ringTail) {
         const uint16_t used = (committedHead - ringTail) & ASCENT_RING_MASK;
         uint16_t take = 1;
@@ -436,7 +442,7 @@ static void ascentUpdateAt(uint32_t now)
         if (take > ASCENT_CHUNK || !isPacketEnd((ringTail + take - 1) & ASCENT_RING_MASK)) {
             stats.queueErrors++;
             ascentAvailable = false;
-            debug[0] = 11;
+            stats.status = ASCENT_STATUS_QUEUE_ERROR;
             return;
         }
         const uint16_t contiguous = MIN(take, (uint16_t)(ASCENT_RING_SIZE - ringTail));
@@ -460,7 +466,6 @@ static void ascentUpdateAt(uint32_t now)
         ringTail = (ringTail + take) & ASCENT_RING_MASK;
         transaction.command = ASCENT_MSP_DATA;
         transaction.payloadLength = take;
-        debug[2]++;
     }
     transaction.frameLength = (length + 3) & ~3;
     memset(frameBuf + length, 0xFF, transaction.frameLength - length);
@@ -508,7 +513,6 @@ void ascentForceIFrame(void)
 static void publishPacket(unsigned length, unsigned mainCount)
 {
     if (length > (unsigned)ascentWriteFree()) {
-        debug[3] += mainCount;
         stats.droppedPackets++;
         stats.droppedMainFrames += mainCount;
         // A long run of consecutive drops means the producer outruns the bus;
@@ -530,7 +534,6 @@ static void publishPacket(unsigned length, unsigned mainCount)
     stats.queuedBytes += length;
     const unsigned used = (ringHead - ringTail) & ASCENT_RING_MASK;
     if (used > stats.ringHighWater) stats.ringHighWater = used;
-    debug[1] = ringHead;
 }
 
 void ascentFlushPacket(void)
@@ -582,7 +585,6 @@ bool ascentEndFrame(void)
         const unsigned tailLength = packet.length - tailStart;
         const uint32_t lastMainUs = packet.lastMainUs;
         if (droppingFrame || rebaseLength + tailLength + encodedLength > ASCENT_CHUNK) {
-            debug[3]++;
             stats.droppedAuxFrames++;
             forceIFrame = true;
             return false;
@@ -615,7 +617,6 @@ bool ascentEndFrame(void)
         return false;
     }
     if ((!main && !packet.length) || packet.length + encodedLength > ASCENT_CHUNK) {
-        if (!packet.lastMainStart || !packet.length) debug[3]++;
         return false;
     }
     if (main) {
@@ -644,7 +645,7 @@ void ascentWriteByte(uint8_t value)
     if (header.state == HEADER_BUILDING) {
         if (header.length >= ASCENT_HEADER_CAPACITY) {
             ascentAvailable = false;
-            debug[0] = 10;
+            stats.status = ASCENT_STATUS_HEADER_OVERFLOW;
             return;
         }
         header.data[header.length++] = value;
@@ -669,7 +670,7 @@ void ascentWrite(const uint8_t *data, int len)
     if (header.state == HEADER_BUILDING) {
         if (len < 0 || len > ASCENT_HEADER_CAPACITY - header.length) {
             ascentAvailable = false;
-            debug[0] = 10;
+            stats.status = ASCENT_STATUS_HEADER_OVERFLOW;
             return;
         }
         for (int i = 0; i < len; i++) {
@@ -696,7 +697,6 @@ void ascentWrite(const uint8_t *data, int len)
     if (len < 0 || len > ASCENT_CHUNK - *length) {
         droppingFrame = true;
         frameWritePtr = frameWriteEnd = NULL;
-        debug[6]++;
         stats.oversizedFrames++;
         return;
     }
@@ -729,18 +729,18 @@ void ascentInit(void)
     ascentDev = &ascentDevInstance;
     ascentDev->busType_u.spi.csnPin = IOGetByTag(IO_TAG(ASCENT_SPI_CS_PIN));
 
-    debug[0] = 1;
+    stats.status = ASCENT_STATUS_INITIALIZING;
     if (!IOIsFreeOrPreinit(ascentDev->busType_u.spi.csnPin)) {
-        debug[0] = 2;
+        stats.status = ASCENT_STATUS_CS_UNAVAILABLE;
         return;
     }
 
     const uint32_t spiDevice = SPI_DEV_TO_CFG(spiDeviceByInstance((const spiResource_t *)ASCENT_SPI_INSTANCE));
     if (!spiSetBusInstance(ascentDev, spiDevice)) {
-        debug[0] = 3;
+        stats.status = ASCENT_STATUS_SPI_UNAVAILABLE;
         return;
     }
-    debug[0] = 4;
+    stats.status = ASCENT_STATUS_CONFIGURING;
 
     IOInit(ascentDev->busType_u.spi.csnPin, OWNER_ASCENT, 0);
     IOConfigGPIO(ascentDev->busType_u.spi.csnPin, SPI_IO_CS_CFG);
@@ -753,6 +753,6 @@ void ascentInit(void)
     transaction.nextFrameUs = micros();
     ascentCancelLog();
     ascentAvailable = true;
-    debug[0] = 7;
+    stats.status = ASCENT_STATUS_READY;
 }
 #endif

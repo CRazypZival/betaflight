@@ -421,6 +421,33 @@ TEST_F(BlackboxAscentTest, GpsHomeRetainsLegacyClock)
     }
 }
 
+TEST_F(BlackboxAscentTest, UpdatePreservesSelectedDebugMode)
+{
+    const uint8_t savedMode = debugMode;
+    int16_t savedDebug[DEBUG16_VALUE_COUNT];
+    memcpy(savedDebug, debug, sizeof(debug));
+    targetPidLooptime = 250;
+    blackboxConfigMutable()->mode = BLACKBOX_MODE_NORMAL;
+    for (const auto mode : {DEBUG_NONE, DEBUG_SCHEDULER_DETERMINISM, DEBUG_GYRO_RAW}) {
+        debugMode = mode;
+        for (int i = 0; i < DEBUG16_VALUE_COUNT; i++) {
+            debug[i] = 1000 + i;
+        }
+        for (const auto device : {BLACKBOX_DEVICE_NONE, BLACKBOX_DEVICE_ASCENT,
+                 BLACKBOX_DEVICE_FLASH, BLACKBOX_DEVICE_SDCARD, BLACKBOX_DEVICE_SERIAL}) {
+            blackboxConfigMutable()->device = device;
+            blackboxInit();
+            blackboxUpdate(1000);
+            EXPECT_EQ(mode, debugMode);
+            for (int i = 0; i < DEBUG16_VALUE_COUNT; i++) {
+                EXPECT_EQ(1000 + i, debug[i]) << "device=" << device << " channel=" << i;
+            }
+        }
+    }
+    debugMode = savedMode;
+    memcpy(debug, savedDebug, sizeof(debug));
+}
+
 // STUBS
 extern "C" {
 
@@ -474,6 +501,8 @@ bool ascentBeginRebase(void) { return false; }
 void ascentFlushPacket(void) {}
 void ascentForceIFrame(void) {}
 void ascentRecordLogTime(uint32_t, uint32_t) {}
+void ascentRecordBlackboxState(uint8_t, uint8_t) {}
+void ascentSetPacketHoldUs(uint16_t) {}
 void ascentWriteByte(uint8_t) {}
 void ascentBeginHeader(void) {}
 void ascentEndHeader(void) {}

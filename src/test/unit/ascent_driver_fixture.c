@@ -17,7 +17,6 @@ void ascentFixtureReset(void)
     clockUs = 0;
     pending = NULL;
     memset(&transaction, 0, sizeof(transaction));
-    memset(debug, 0, sizeof(int16_t) * 8);
     ascentInit();
 }
 
@@ -61,8 +60,9 @@ void ascentFixtureClose(void)
     assert(ascentFlushed());
     fclose(capture);
     capture = NULL;
-    FILE *stats = fopen(statsPath, "w");
-    assert(stats);
-    fprintf(stats, "%d %d\n", debug[3], debug[6]);
-    fclose(stats);
+    FILE *statsFile = fopen(statsPath, "w");
+    assert(statsFile);
+    const ascentStats_t *s = ascentGetStats();
+    fprintf(statsFile, "%u %u\n", s->droppedMainFrames + s->droppedAuxFrames, s->oversizedFrames);
+    fclose(statsFile);
 }

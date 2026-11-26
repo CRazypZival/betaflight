@@ -1,6 +1,19 @@
 # ASCENT：SOC 黑盒子开发记录（agent 交接文档）
 
-更新：2026-11-17。以下历史记录有过期结论，以本节、当前需求和代码为准。
+更新：2026-11-19。以下历史记录有过期结论，以本节、当前需求和代码为准。
+
+## 当前实现：ASCENT诊断与debug模式隔离（2026-11-19）
+
+- ASCENT驱动不再读写公共 `debug[]`；`blackboxUpdate()` 不再覆盖槽4/5。
+  黑盒子按原来的 `debug_mode` 和字段开关采集debug数据。
+- 发送、丢弃、超长帧和重试复用已有stats；新增 `status`、`blackboxState`、`blackboxMode`，
+  CLI `ascent` 可查看，`ascent reset` 保留这些状态。旧SWD脚本应改读stats，不能再依赖debug槽。
+- status沿用原诊断数字：0未初始化、1初始化中、2 CS不可用、3 SPI不可用、4配置中、7就绪、
+  8 DMA超时、9 DMA不可用、10头溢出、11包界错误。blackbox状态/模式编号保持原枚举。
+- 驱动/ESP参考端ASan/UBSan回归通过；blackbox 13项、blackbox-ascent 14项通过，
+  1项可选导出测试跳过。覆盖debug槽不被覆盖、独立诊断计数和清计数后保留故障状态。
+- CADDXNEXUS编译通过，固件 `obj/betaflight_2026.6.2_STM32G474_CADDXNEXUS.hex`，SHA256：
+  `bd8375f91daefa5ae52a28cd2a4da7a7e027918aa7b7c57995bc804bf104e6e2`。本轮未烧录硬件。
 
 ## 当前实现：低PID下保留P帧（2026-11-17）
 

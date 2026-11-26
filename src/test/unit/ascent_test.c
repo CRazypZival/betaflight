@@ -3,7 +3,8 @@
 #include "../../main/drivers/ascent.c"
 
 uint8_t armingFlags, systemState;
-int16_t debug[8];
+int16_t debug[8] = {101, -202, 303, -404, 505, -606, 707, -808};
+static const int16_t expectedDebug[8] = {101, -202, 303, -404, 505, -606, 707, -808};
 static uint32_t clockUs, dmaUntil;
 static unsigned frames;
 static uint8_t stream[16384];
@@ -98,6 +99,7 @@ static void drain(unsigned ticks)
 }
 static void reset(void)
 {
+    assert(!memcmp(debug, expectedDebug, sizeof(debug)));
     clockUs = dmaUntil = 0;
     pendingSegments = NULL; sharedBusyUntil = 0; dmaEnabled = true;
     armingFlags = 0; systemState = SYSTEM_STATE_READY;
@@ -110,13 +112,14 @@ static void reset(void)
     committedHead = 0;
     writingFrame = droppingFrame = false;
     memset(packetEnds, 0, sizeof(packetEnds));
-    memset(debug, 0, sizeof(debug));
     transaction.sequence = 0;
     ascentAvailable = false;
     transaction.state = ASCENT_IDLE;
     transaction.nextFrameUs = 0;
     ascentInit();
     assert(ascentIsAvailable());
+    assert(ascentGetStats()->status == ASCENT_STATUS_READY);
+    assert(!memcmp(debug, expectedDebug, sizeof(debug)));
     header.state = HEADER_READY;
     ascentSetRecording(true);
 }
@@ -265,7 +268,7 @@ int main(void)
     assert(!putFrame('P', 10));
     assert(putFrame('I', ASCENT_CHUNK));
     ascentFlushPacket(); transaction.nextFrameUs = clockUs; drain(100);
-    assert(frames == 1 && writePtr == ASCENT_CHUNK && debug[6] == 1);
+    assert(frames == 1 && writePtr == ASCENT_CHUNK && stats.oversizedFrames == 1);
     puts("PASS no auxiliary-only packets, no oversized prefix, no dependent P after a drop");
 
     reset(); holdPacket();
@@ -273,7 +276,7 @@ int main(void)
         assert(putFrame('I', 247));
         ascentFlushPacket();
     }
-    assert(debug[3] == 1 && ringHead == 3952 && committedHead == 3952);
+    assert(stats.droppedMainFrames == 1 && ringHead == 3952 && committedHead == 3952);
     transaction.nextFrameUs = clockUs; drain(200);
     assert(frames == 16 && writePtr == 3952);
     holdPacket(); assert(putFrame('I', 200)); ascentFlushPacket();
@@ -299,6 +302,7 @@ int main(void)
     reset(); dmaEnabled = false;
     assert(putFrame('I', 100)); ascentFlushPacket(); tick();
     assert(!ascentIsAvailable() && !pendingSegments && ascentFlushed() && !ascentWriteFree());
+    assert(ascentGetStats()->status == ASCENT_STATUS_DMA_UNAVAILABLE);
     puts("PASS missing DMA disables logging without blocking");
 
     reset(); assert(putFrame('I', 100)); ascentFlushPacket(); tick();
@@ -307,6 +311,7 @@ int main(void)
     dmaUntil = clockUs + 1000000000;
     drain(110);
     assert(!ascentIsAvailable() && ascentFlushed());
+    assert(ascentGetStats()->status == ASCENT_STATUS_DMA_TIMEOUT);
     putFrame('I', 100); tick();
     assert(pendingSegments == inFlight && !memcmp(frameBuf, savedFrame, sizeof(savedFrame)));
     dmaUntil = clockUs - 1; tick();
@@ -418,16 +423,16 @@ int main(void)
     assert(!memcmp(receivedHeader, data, sizeof(data)));
     const uint32_t timeout = header.ackDeadline;
     queueAck(header.session, header.crc, 1); deliverReply();
-    assert(header.state == HEADER_SENDING && cmp32(clockUs, timeout) < 0 && debug[7] == 1);
+    assert(header.state == HEADER_SENDING && cmp32(clockUs, timeout) < 0 && stats.retries == 1);
     queueAck(header.session, header.crc, 1); deliverReply();
-    assert(debug[7] == 1 && header.offset);
+    assert(stats.retries == 1 && header.offset);
     waitHeader();
     const unsigned headerEndCount = headerEnds;
     for (unsigned i = 0; i < 250 && headerEnds == headerEndCount; i++) tick();
-    assert(headerEnds == headerEndCount + 1 && debug[7] == 2 && !frames);
+    assert(headerEnds == headerEndCount + 1 && stats.retries == 2 && !frames);
     waitHeader(); queueAck(header.session, header.crc, 0); deliverReply();
     queueAck(header.session, header.crc, 1); deliverReply();
-    assert(ascentHeaderReady() && debug[7] == 2);
+    assert(ascentHeaderReady() && stats.retries == 2);
     assert(putFrame('I', 20)); ascentFlushPacket(); drain(50);
     assert(frames == 1 && writePtr == 20);
     puts("PASS segmented header retry, immediate failure, duplicate failure, ACK loss timeout and DATA release");
@@ -451,7 +456,17 @@ int main(void)
     assert(header.state == HEADER_BUILDING && !header.sent);
     ascentWrite(big, sizeof(big)); ascentWrite(big, sizeof(big)); ascentWrite(big, sizeof(big));
     ascentWrite(big, sizeof(big));
-    assert(!ascentIsAvailable() && debug[0] == 10);
+    assert(!ascentIsAvailable() && ascentGetStats()->status == ASCENT_STATUS_HEADER_OVERFLOW);
     puts("PASS cancellation preserves in-flight DMA; oversized header disables device without overflow");
+
+    ascentRecordBlackboxState(16, 1);
+    ascentRecordLogTime(200, 100);
+    ascentResetStats();
+    assert(ascentGetStats()->status == ASCENT_STATUS_HEADER_OVERFLOW);
+    assert(ascentGetStats()->blackboxState == 16 && ascentGetStats()->blackboxMode == 1);
+    assert(!ascentIsAvailable() && !stats.logMaxUs && !stats.logOverruns);
+    assert(!stats.headerPackets && !stats.headerBytes && !stats.polls);
+    assert(!memcmp(debug, expectedDebug, sizeof(debug)));
+    puts("PASS diagnostics use private stats, counter reset preserves status, public debug stays unchanged");
     return 0;
 }

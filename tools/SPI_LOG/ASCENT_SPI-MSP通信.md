@@ -54,6 +54,8 @@ S/G/H/E保留原有产生频率；分文件仍需补必要状态，头重传规�
 
 # 计数和超时
 FC用CLI命令 ascent 查看32位累计计数，重启清零；ESP串口每秒打印RX计数。
+ASCENT诊断只写自己的stats，不占用公共debug[]；黑盒子按所选debug模式和字段开关记录。
+ascent同时显示status、blackbox_state、blackbox_mode；ascent reset只清计数，保留状态。
 分别记DATA包/字节、HEADER包/字节，比较FC完成发送与接收端通过CRC的数量。
 接收端再分收到、成功写入、未收齐头拒收、存储满、写入失败；不能把收到当成保存成功。
 seq只算传输缺口，包含HEADER；8位回绕、重启或连续丢256包不能靠seq精确算丢包数。

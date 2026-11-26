@@ -37,6 +37,19 @@
 #define ASCENT_MSP_HEADER_REQ 0x5A12
 #define ASCENT_MSP_HEADER_ACK 0x5A13
 
+typedef enum {
+    ASCENT_STATUS_UNINITIALIZED = 0,
+    ASCENT_STATUS_INITIALIZING = 1,
+    ASCENT_STATUS_CS_UNAVAILABLE = 2,
+    ASCENT_STATUS_SPI_UNAVAILABLE = 3,
+    ASCENT_STATUS_CONFIGURING = 4,
+    ASCENT_STATUS_READY = 7,
+    ASCENT_STATUS_DMA_TIMEOUT = 8,
+    ASCENT_STATUS_DMA_UNAVAILABLE = 9,
+    ASCENT_STATUS_HEADER_OVERFLOW = 10,
+    ASCENT_STATUS_QUEUE_ERROR = 11,
+} ascentStatus_e;
+
 typedef struct ascentStats_s {
     uint32_t dataPackets, dataBytes, headerPackets, headerBytes, polls;
     uint32_t queuedPackets, queuedBytes, droppedPackets, droppedMainFrames, droppedAuxFrames, oversizedFrames;
@@ -46,6 +59,8 @@ typedef struct ascentStats_s {
     // Why a scheduling slot produced no DATA: starved = ring empty or packet sealed,
     // blocked = SPI busy / gap not elapsed. Separates producer stalls from bus contention.
     uint32_t idleStarved, idleBlocked, dropRunMax, dropRuns;
+    ascentStatus_e status;
+    uint8_t blackboxState, blackboxMode;
 } ascentStats_t;
 
 const ascentStats_t *ascentGetStats(void);
@@ -55,6 +70,7 @@ uint16_t ascentGetFrameGap(void);
 void ascentSetPacketHoldUs(uint16_t us);
 uint16_t ascentGetPacketHoldUs(void);
 void ascentRecordLogTime(uint32_t elapsedUs, uint32_t budgetUs);
+void ascentRecordBlackboxState(uint8_t state, uint8_t mode);
 
 void ascentInit(void);
 void ascentUpdate(void);

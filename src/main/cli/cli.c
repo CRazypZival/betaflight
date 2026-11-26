@@ -8308,6 +8308,7 @@ static void cliAscent(const char *cmdName, char *cmdline)
         return;
     }
     const ascentStats_t s = *ascentGetStats();
+    cliPrintLinef("status=%u blackbox_state=%u blackbox_mode=%u", (unsigned)s.status, (unsigned)s.blackboxState, (unsigned)s.blackboxMode);
     cliPrintLinef("DATA packets=%u bytes=%u HEADER packets=%u bytes=%u polls=%u", s.dataPackets, s.dataBytes, s.headerPackets, s.headerBytes, s.polls);
     cliPrintLinef("queued packets=%u bytes=%u ring_high=%u", s.queuedPackets, s.queuedBytes, s.ringHighWater);
     cliPrintLinef("drop packets=%u main=%u aux=%u oversized=%u", s.droppedPackets, s.droppedMainFrames, s.droppedAuxFrames, s.oversizedFrames);
